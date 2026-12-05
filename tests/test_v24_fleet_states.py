@@ -126,5 +126,41 @@ class FleetStatesTests(unittest.TestCase):
                 self.assertEqual(clones, [])
 
 
+    def test_near_floor_while_learning_never_shows_negative_days(self) -> None:
+        hb = _hb(disk__free_gb=27.9, burn__days_to_floor=-1.0)
+        page = _page(hb)
+        self.assertIn("NEAR FLOOR", page)
+        self.assertNotIn("TTF -", page)
+        self.assertNotIn("All clear", page)
+        act, sev = _next_action_for_hb(hb)
+        self.assertEqual(sev, "warn")
+        self.assertIn("40%", act)
+
+
+    def test_sparse_file_counts_allocated_bytes_not_its_cap(self) -> None:
+        # A VM image with a 1 GiB cap holding 1 MiB must not read as 1 GiB in top/blame (client report, 5 Dec).
+        from disk_os.scanner import _bounded_tree_size
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "disk")
+            with open(img, "wb") as fh:
+                fh.write(b"x" * (1 << 20))
+                fh.truncate(1 << 30)
+            total, files, truncated = _bounded_tree_size(tmp, time.monotonic() + 10)
+        self.assertEqual(files, 1)
+        self.assertFalse(truncated)
+        self.assertLess(total, 8 << 20)
+        self.assertGreaterEqual(total, 1 << 20)
+
+    def test_npm_cacache_is_declared_l1_and_scanned(self) -> None:
+        from disk_os import fleet as fleet_mod
+
+        for prof in ("mac-client", "mac-server", "linux-workstation"):
+            pol = fleet_mod.build_profile_policy(prof, "/home/x")
+            self.assertIn("/home/x/.npm/_cacache", pol["cache_paths"])
+        for prof in ("mac-client", "mac-server"):
+            self.assertIn("/home/x/.npm", fleet_mod.build_profile_policy(prof, "/home/x")["scan_roots"])
+
+
 if __name__ == "__main__":
     unittest.main()

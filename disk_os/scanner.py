@@ -114,8 +114,14 @@ def init_db(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _alloc_bytes(st: os.stat_result) -> int:
+    """Bytes the file really holds on disk (sparse VM images report their cap in st_size)."""
+    blocks = getattr(st, "st_blocks", None)
+    return int(blocks) * 512 if blocks is not None else int(st.st_size)
+
+
 def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
-    """Compute logical byte total and file count without crossing mountpoints."""
+    """Compute allocated byte total (du semantics) and file count without crossing mountpoints."""
     total = 0
     files = 0
     truncated = False
@@ -141,7 +147,7 @@ def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
                         if st.st_dev == root_dev:
                             stack.append(entry.path)
                     else:
-                        total += st.st_size
+                        total += _alloc_bytes(st)
                         files += 1
         except OSError:
             continue

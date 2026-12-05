@@ -96,6 +96,7 @@ def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.cache/mini-test",
                 f"{home}/Library/Caches/typescript",
                 "/tmp/node-compile-cache",
+                f"{home}/.npm/_cacache",
             ]
             + _darwin_chrome_code_sign_clone_dir(),
             "worktree_roots": [
@@ -109,7 +110,8 @@ def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.npm",
                 f"{home}/.cache/uv",
             ],
-            "scan_roots": [f"{home}/Projects", f"{home}/.cache", f"{home}/.t3"],
+            "scan_roots": [f"{home}/Projects", f"{home}/.cache", f"{home}/.t3", f"{home}/.npm"]
+            + _darwin_chrome_code_sign_clone_dir(),
             "sqlite_watches": [
                 f"{home}/.t3/userdata/statev2.sqlite",
                 f"{home}/.codex/thread_history_1.sqlite",
@@ -122,6 +124,7 @@ def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.cache/mini-test",
                 f"{home}/.cache/ci-pretest",
                 f"{home}/tmp/node-compile-cache",
+                f"{home}/.npm/_cacache",
             ]
             + _darwin_chrome_code_sign_clone_dir(),
             "worktree_roots": [],
@@ -133,7 +136,8 @@ def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.npm",
                 f"{home}/.cache/uv",
             ],
-            "scan_roots": [f"{home}/.cache", f"{home}/Library/Caches", f"{home}/.t3"],
+            "scan_roots": [f"{home}/.cache", f"{home}/Library/Caches", f"{home}/.t3", f"{home}/.npm"]
+            + _darwin_chrome_code_sign_clone_dir(),
             "sqlite_watches": [
                 f"{home}/.t3/userdata/statev2.sqlite",
                 f"{home}/.codex/thread_history_1.sqlite",
@@ -147,6 +151,7 @@ def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
             f"{home}/.cache/ci-pretest",
             "/tmp/node-compile-cache",
             f"/tmp/tsx-{uid}",
+            f"{home}/.npm/_cacache",
         ],
         "worktree_roots": [
             f"{home}/Projects",
