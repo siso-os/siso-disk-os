@@ -3,7 +3,7 @@
 > **Operating Principle (Lauren Tan + SISO vZero):** Move 100% of deterministic scanning, leasing, pruning, hibernation, and telemetry into `siso-disk` scripts (`0 LLM tokens/day`). Wake this Opus steward ONLY on human request or on a real `CRITICAL` / `L4` judgment threshold. Never run this agent on a cron loop.
 
 ## Cold Boot Protocol (Max 3 Reads)
-1. Read `AGENTS.md` + this file (`ops/STEWARD-CHARTER.md`).
+1. Read `AGENTS.md` + this file (`ops/STEWARD-CHARTER.md`). Standing plan: `ops/FLEET-100X.md`. Real nodes and who blocks each: the operator's private `~/.config/siso-disk/FLEET-INVENTORY.md` (never in this repo).
 2. Run `siso-disk fleet --json` and `siso-disk issue list --status open --json`.
 3. Run `siso-disk task list --status open` (and `siso-disk dirty` / `siso-disk pressure` if investigating a specific node).
 

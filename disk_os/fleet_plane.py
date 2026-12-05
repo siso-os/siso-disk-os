@@ -18,7 +18,10 @@ from disk_os.policy import Policy
 from disk_os.pressure import collect_pressure
 from disk_os.tracker import _read_jsonl, default_runs_log_path, list_issues
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
+STALE_SCAN_S = 3 * 3600  # hourly scan timer missed 3 runs
+LEARN_MIN_SAMPLES = 6  # Theil-Sen is robust on few points, but not on one or two
+LEARN_MIN_SPAN_S = 12 * 3600
 HEARTBEAT_MAX_BYTES = 1024
 OPAQUE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,15}$")
 ALLOWED_ROLES = frozenset({"linux-workstation", "mac-server", "mac-client", "linux-vps", "unknown"})
@@ -87,8 +90,8 @@ def validate_heartbeat(hb: dict[str, Any]) -> tuple[bool, str]:
         "disk": {"total_gb": False, "free_gb": False, "free_struct_gb": False, "floor_gb": False},
         "mem": {"avail_pct": True, "swap_gb": False, "psi10": True},
         "vm": {"sparse_gb": False, "reclaim_est_gb": False},
-        "db": {"largest_gb": False, "freelist_pct": False},
-        "wt": {"n": False, "idle48": False, "hib_gb": False},
+        "db": {"largest_gb": True, "freelist_pct": True},
+        "wt": {"n": True, "idle48": True, "hib_gb": False},
         "burn": {"gbpd_24h": False, "gbpd_7d": False, "days_to_floor": False},
         "ap": {"last_ok_h": False, "reclaimed_gb_24h": False, "p1": False},
     }
@@ -224,7 +227,10 @@ def compute_burn_metrics(
     eff_burn = gbpd_24h if (gbpd_7d > 0 and gbpd_24h >= 2.0 * gbpd_7d) else max(gbpd_7d, gbpd_24h if gbpd_7d == 0 else 0.0)
     # Conservative days_to_floor computed from RAW free_gb (never padded with optimistic VM reclaim guesses!).
     headroom = max(0.0, free_gb - floor_gb)
-    if eff_burn <= 0.01:
+    span_s = (float(rows_7d[-1]["ts"]) - float(rows_7d[0]["ts"])) if len(rows_7d) >= 2 else 0.0
+    if headroom > 0 and (len(rows_7d) < LEARN_MIN_SAMPLES or span_s < LEARN_MIN_SPAN_S):
+        days_to_floor = -1.0  # "learning": too little history to predict; never a fake 999
+    elif eff_burn <= 0.01:
         days_to_floor = 999.0 if headroom > 0 else 0.0
     else:
         days_to_floor = round(headroom / eff_burn, 1)
@@ -233,44 +239,62 @@ def compute_burn_metrics(
         "gbpd_24h": gbpd_24h,
         "gbpd_7d": gbpd_7d,
         "days_to_floor": min(999.0, days_to_floor),
+        "samples": len(rows_7d),
         "sparkline": spark,
     }
 
 
 def _read_latest_scan_metrics(index_db_path: str) -> dict[str, Any]:
-    out = {"scan_age_s": -1, "wt_n": 0, "wt_idle48": 0, "largest_db_gb": 0.0, "freelist_pct": 0}
+    """Read worktree + watched-DB rollups from the newest scan snapshot.
+
+    Any field this cannot read stays None ("unknown"), never 0: a silent 0 renders as
+    "All clear" and hides a 9 GiB DB or 250 lanes (ops/SOLVED-ISSUES.md, heartbeat-zeros).
+    """
+    out: dict[str, Any] = {"scan_age_s": -1, "wt_n": None, "wt_idle48": None, "largest_db_gb": None, "freelist_pct": None}
     if not os.path.isfile(index_db_path):
         return out
     try:
         conn = sqlite3.connect(f"file:{index_db_path}?mode=ro", uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return out
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        row = conn.execute("SELECT id, ts FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            return out
+        snap_id, snap_ts = int(row[0]), int(row[1])
+        out["scan_age_s"] = max(0, int(time.time()) - snap_ts)
+        cutoff_ns = int((time.time() - 48 * 3600) * 1e9)
         try:
-            conn.execute("PRAGMA query_only=ON")
-            row = conn.execute("SELECT id, ts FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
-            if not row:
-                return out
-            snap_id, snap_ts = int(row[0]), int(row[1])
-            out["scan_age_s"] = max(0, int(time.time()) - snap_ts)
-            wt_row = conn.execute(
-                "SELECT COUNT(*), SUM(CASE WHEN mtime_ns > 0 AND mtime_ns < ? THEN 1 ELSE 0 END) "
-                "FROM worktrees WHERE snapshot_id=?",
-                (int((time.time() - 48 * 3600) * 1e9), snap_id),
+            n_row = conn.execute("SELECT COUNT(*) FROM worktrees WHERE snapshot_id=?", (snap_id,)).fetchone()
+            out["wt_n"] = int(n_row[0] or 0)
+            idle_row = conn.execute(
+                "SELECT COUNT(*) FROM worktrees w JOIN worktree_cache c ON c.path = w.path "
+                "WHERE w.snapshot_id=? AND MAX(c.root_mtime_ns, c.git_index_mtime_ns, c.git_head_mtime_ns) < ?",
+                (snap_id, cutoff_ns),
             ).fetchone()
-            if wt_row:
-                out["wt_n"] = int(wt_row[0] or 0)
-                out["wt_idle48"] = int(wt_row[1] or 0)
+            out["wt_idle48"] = int(idle_row[0] or 0)
+        except sqlite3.Error:
+            pass
+        try:
             db_row = conn.execute(
-                "SELECT main_bytes + wal_bytes, freelist_bytes FROM sqlite_dbs WHERE snapshot_id=? ORDER BY (main_bytes + wal_bytes) DESC LIMIT 1",
+                "SELECT main_bytes + wal_bytes, freelist_bytes FROM watched_dbs WHERE snapshot_id=? "
+                "ORDER BY (main_bytes + wal_bytes) DESC LIMIT 1",
                 (snap_id,),
             ).fetchone()
-            if db_row and int(db_row[0] or 0) > 0:
-                tot = int(db_row[0])
+            if db_row is None:
+                out["largest_db_gb"], out["freelist_pct"] = 0.0, 0
+            else:
+                tot = int(db_row[0] or 0)
                 fl = int(db_row[1] or 0)
                 out["largest_db_gb"] = round(tot / (1024**3), 2)
-                out["freelist_pct"] = int(round((fl / tot) * 100))
-        finally:
-            conn.close()
+                out["freelist_pct"] = int(round((fl / tot) * 100)) if tot > 0 else 0
+        except sqlite3.Error:
+            pass
     except sqlite3.Error:
         pass
+    finally:
+        conn.close()
     return out
 
 
@@ -462,6 +486,10 @@ def collect_fleet(
     results: list[dict[str, Any]] = []
     remote_cfgs: list[dict[str, Any]] = []
     for n in nodes_cfg:
+        if n.get("enrolled") is False:
+            nid = str(n.get("id", "n?"))
+            results.append({"node": nid if OPAQUE_ID_RE.fullmatch(nid) else "n?", "status": "not-enrolled", "heartbeat": None})
+            continue
         if not n.get("ssh"):
             hb = build_heartbeat(
                 policy,
@@ -493,30 +521,50 @@ def collect_fleet(
     def _sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
         hb = item.get("heartbeat")
         if not hb:
-            return (0, -1.0, str(item.get("node", "")))
-        return (1, float(hb["burn"]["days_to_floor"]), str(hb["node"]))
+            return (2 if item.get("status") == "not-enrolled" else 0, -1.0, str(item.get("node", "")))
+        ttf = float(hb["burn"]["days_to_floor"])
+        return (1, 999.0 if ttf < 0 else ttf, str(hb["node"]))
 
     results.sort(key=_sort_key)
     return {
         "ts": int(time.time()),
         "node_count": len(results),
         "online_count": sum(1 for r in results if r.get("status") == "ok"),
+        "not_enrolled_count": sum(1 for r in results if r.get("status") == "not-enrolled"),
         "nodes": results,
     }
 
 
+def _ver_tuple(v: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return (0,)
+
+
+def _scan_stale(hb: dict[str, Any]) -> bool:
+    age = hb.get("scan_age_s")
+    return not _is_finite_num(age) or age < 0 or age > STALE_SCAN_S
+
+
 def _next_action_for_hb(hb: dict[str, Any]) -> tuple[str, str]:
     """Compute the single highest-value next action for a fleet node."""
+    if float(hb["disk"]["free_gb"]) < float(hb["disk"]["floor_gb"]):
+        return ("siso-disk autopilot --apply (below floor)", "crit")
+    if _scan_stale(hb):
+        return ("Scans stopped: run siso-disk doctor on this node and check its timers", "warn")
+    if 0 <= float(hb["burn"]["days_to_floor"]) < 7.0:
+        return (f"siso-disk blame (floor in {float(hb['burn']['days_to_floor']):.1f} days)", "warn")
     if float(hb["vm"]["reclaim_est_gb"]) >= 4.0:
         return (f"limactl fstrim (~{hb['vm']['reclaim_est_gb']:.1f} GiB VM sparse)", "warn")
     if float(hb["mem"]["swap_gb"]) >= 6.0:
         return (f"Check top RSS ({hb['mem']['swap_gb']:.1f} GiB swap on disk)", "warn")
+    if hb["db"]["largest_gb"] is None or hb["wt"]["n"] is None:
+        return ("Telemetry incomplete: run siso-disk scan, then check the index schema", "warn")
     if float(hb["db"]["largest_gb"]) >= 5.0:
         return (f"siso-disk compact-sqlite --check ({hb['db']['largest_gb']:.1f} GiB DB)", "info")
-    if int(hb["wt"]["idle48"]) >= 10:
+    if int(hb["wt"]["idle48"] or 0) >= 10:
         return (f"siso-disk autopilot --apply ({hb['wt']['idle48']} idle lanes)", "info")
-    if float(hb["disk"]["free_gb"]) < float(hb["disk"]["floor_gb"]):
-        return ("siso-disk autopilot --apply (below floor)", "crit")
     return ("All clear — zero manual action needed", "ok")
 
 
@@ -529,6 +577,16 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
         node_label = html.escape(str(item.get("node", "unknown")))
         status = html.escape(str(item.get("status", "unknown")))
         hb = item.get("heartbeat")
+        if item.get("status") == "not-enrolled" and not hb:
+            rows_html.append(
+                f"""<div class="node-card">
+  <div class="row-top">
+    <div><span class="node-id">{node_label}</span> <span class="badge badge-muted">NOT ENROLLED</span></div>
+    <div class="mono muted">No agent on this node yet; nothing is measured</div>
+  </div>
+</div>"""
+            )
+            continue
         if not hb or not validate_heartbeat(hb)[0]:
             err_tag = status if not hb else "invalid-heartbeat"
             rows_html.append(
@@ -561,17 +619,30 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
             free_pct = min(100.0, max(2.0, (free_gb / total_gb) * 100.0))
             trans_pct = min(100.0 - free_pct, max(0.0, ((struct_gb - free_gb) / total_gb) * 100.0))
 
-            if free_gb < floor_gb or ttf < 2.0:
+            learning = ttf < 0
+            if free_gb < floor_gb or 0 <= ttf < 2.0:
                 bar_var = "var(--destructive)"
                 pill_cls, pill_txt = "badge-crit", "BREACH" if free_gb < floor_gb else f"TTF {ttf:.1f}d"
-            elif free_gb < floor_gb * 1.4 or ttf < 7.0:
+            elif free_gb < floor_gb * 1.4 or 0 <= ttf < 7.0:
                 bar_var = "var(--warning)"
                 pill_cls, pill_txt = "badge-warn", f"TTF {ttf:.1f}d"
             else:
                 bar_var = "var(--success)"
-                pill_cls, pill_txt = "badge-ok", "HEALTHY" if ttf >= 90 else f"TTF {ttf:.0f}d"
+                pill_cls, pill_txt = "badge-ok", "HEALTHY" if (learning or ttf >= 90) else f"TTF {ttf:.0f}d"
 
             stale_badges = []
+            if _scan_stale(hb):
+                sa = hb.get("scan_age_s")
+                sa_txt = "NO SCAN" if (not _is_finite_num(sa) or sa < 0) else f"SCAN STALE ({int(sa) // 3600}h)"
+                stale_badges.append(f'<span class="badge badge-crit">{sa_txt}</span>')
+                pill_cls, pill_txt = "badge-crit", "STALE"
+            if learning:
+                stale_badges.append('<span class="badge badge-muted">BURN: LEARNING</span>')
+            nv, ov = str(hb["ver"]), VERSION
+            if _ver_tuple(nv) < _ver_tuple(ov):
+                stale_badges.append(f'<span class="badge badge-warn">OLD v{html.escape(nv)}</span>')
+            elif _ver_tuple(nv) > _ver_tuple(ov):
+                stale_badges.append(f'<span class="badge badge-muted">NEWER v{html.escape(nv)}</span>')
             if age_s > 7200:
                 stale_badges.append(f'<span class="badge badge-crit">STALE HB ({age_s // 3600}h)</span>')
             if last_ok_h > 26.0:
@@ -588,8 +659,14 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
                 if last_ok_h >= 0
                 else "observe-only"
             )
-            wt_str = f"{int(hb['wt']['n'])} wt ({int(hb['wt']['idle48'])} idle &gt;48h)"
-            db_str = f"max DB {float(hb['db']['largest_gb']):.1f} GiB"
+            wt_n, wt_idle = hb["wt"]["n"], hb["wt"]["idle48"]
+            wt_str = (
+                f"{int(wt_n)} wt ({'?' if wt_idle is None else int(wt_idle)} idle &gt;48h)"
+                if wt_n is not None
+                else "unknown"
+            )
+            db_gb = hb["db"]["largest_gb"]
+            db_str = "max DB unknown" if db_gb is None else f"max DB {float(db_gb):.1f} GiB"
 
             rows_html.append(
                 f"""<div class="node-card">
@@ -609,7 +686,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
   </div>
   <div class="metrics-grid mono">
     <div><span class="muted">Structural:</span> {struct_gb:.1f}G <span class="muted">(swap {swap_gb:.1f}G, VM {vm_rec:.1f}G)</span></div>
-    <div><span class="muted">Burn 7d:</span> {gbpd:.2f} GiB/d</div>
+    <div><span class="muted">Burn 7d:</span> {"learning (needs 12 h of samples)" if learning else f"{gbpd:.2f} GiB/d"}</div>
     <div><span class="muted">Worktrees:</span> {wt_str}</div>
     <div><span class="muted">SQLite:</span> {db_str}</div>
     <div><span class="muted">Autopilot:</span> {ap_str}</div>
@@ -624,7 +701,8 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
             )
 
     online = int(fleet_data.get("online_count", 0))
-    total_n = int(fleet_data.get("node_count", 0))
+    not_enrolled = int(fleet_data.get("not_enrolled_count", 0))
+    total_n = int(fleet_data.get("node_count", 0)) - not_enrolled
     body_rows = "\n".join(rows_html) if rows_html else '<div class="node-card muted">No fleet nodes configured.</div>'
 
     # Strictly obeys T3 html_render rules: no background/border/padding on html/body/outer container;
@@ -659,7 +737,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
 <body>
 <div class="fleet-wrap">
   <div class="summary-strip">
-    <div><strong>SISO Disk OS v{html.escape(VERSION)}</strong> &middot; Fleet Telemetry ({online}/{total_n} online)</div>
+    <div><strong>SISO Disk OS v{html.escape(VERSION)}</strong> &middot; Fleet Telemetry ({online}/{total_n} online{f" &middot; {not_enrolled} not enrolled" if not_enrolled else ""})</div>
     <div class="mono muted">Solid bar = raw free &middot; Blue extension = transient swap/VM reclaimable</div>
   </div>
   {body_rows}

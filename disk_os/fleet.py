@@ -30,6 +30,19 @@ PROFILE_ALIASES = {
 }
 
 
+def _darwin_chrome_code_sign_clone_dir() -> list[str]:
+    """Headless Chrome clones its app bundle here per launch and never cleans up after killed runs (PROJECT-KERNELS §9)."""
+    if platform.system() != "Darwin":
+        return []
+    try:
+        tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if not tmp.startswith("/"):
+        return []
+    return [os.path.normpath(os.path.join(tmp, "..", "X", "com.google.Chrome.code_sign_clone"))]
+
+
 def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
     """Generate a clean, strictly tenant-isolated policy template for any machine role."""
     prof = PROFILE_ALIASES.get(profile.lower())
@@ -83,7 +96,8 @@ def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.cache/mini-test",
                 f"{home}/Library/Caches/typescript",
                 "/tmp/node-compile-cache",
-            ],
+            ]
+            + _darwin_chrome_code_sign_clone_dir(),
             "worktree_roots": [
                 f"{home}/Projects",
             ],
@@ -108,7 +122,8 @@ def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.cache/mini-test",
                 f"{home}/.cache/ci-pretest",
                 f"{home}/tmp/node-compile-cache",
-            ],
+            ]
+            + _darwin_chrome_code_sign_clone_dir(),
             "worktree_roots": [],
             "scratch_roots": [f"{home}/tmp"],
             "archive_roots": [],
