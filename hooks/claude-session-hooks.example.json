@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "siso-disk lease acquire --path \"$PWD\" --owner-kind claude-session --owner-id \"${CLAUDE_SESSION_ID:-local}\" --pid \"$$\" --ttl 3600 --json >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "siso-disk reconcile --json >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ]
+  }
+}
