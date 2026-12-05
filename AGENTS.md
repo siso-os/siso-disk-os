@@ -1,8 +1,9 @@
 # SISO Disk OS (`agents/harness/disk-os`) — Agent Operating Contract
 
-Read these two short files BEFORE editing any code here (<1,500 tokens total):
+Read these short files BEFORE editing any code here (<1,500 tokens total):
 1. [`STATE.md`](./STATE.md) — current phase, live benchmarks, and next items.
-2. [`INVARIANTS.md`](./INVARIANTS.md) — non-negotiable safety laws (`INV-01`–`INV-08`) distilled from multi-model red-team reviews.
+2. [`INVARIANTS.md`](./INVARIANTS.md) — non-negotiable safety laws (`INV-01`–`INV-11`) distilled from multi-model red-team reviews.
+3. [`ops/SOLVED-ISSUES.md`](./ops/SOLVED-ISSUES.md) & [`ops/PROJECT-KERNELS.md`](./ops/PROJECT-KERNELS.md) — compounding incident ledger and per-project storage optimization rules.
 
 ## Verification (Always Run Before Push)
 ```bash

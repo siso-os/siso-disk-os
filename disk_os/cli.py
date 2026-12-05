@@ -8,8 +8,10 @@ import time
 from typing import Any
 
 from disk_os.archive import ArchiveError, archive_git_ref
+from disk_os.autopilot import optimize_audit, run_autopilot
 from disk_os.btrfs import detect_engine
-from disk_os.fs_ops import FsOpError
+from disk_os.fleet import install_agent
+from disk_os.fs_ops import FsOpError, run_lock
 from disk_os.leases import LeaseError, LeaseStore, default_lease_db
 from disk_os.mutator import (
     SafetyRefusal,
@@ -28,6 +30,14 @@ from disk_os.scanner import (
     parse_duration_seconds,
     query_latest_snapshot_id,
     run_scan,
+)
+from disk_os.tracker import (
+    add_task,
+    complete_task,
+    list_issues,
+    list_tasks,
+    open_or_bump_issue,
+    solve_issue,
 )
 
 GIB = 1024**3
@@ -392,8 +402,13 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         if not data["findings"]:
             print("  [PASS    ] All kernel and policy checks clear.")
     elif cmd == "scan":
+        cache_note = (
+            f" (cache hits={data.get('worktree_cache_hits', 0)}, misses={data.get('worktree_cache_misses', 0)})"
+            if data.get("mode") == "full"
+            else " (fast mode)"
+        )
         print(
-            f"SCAN #{data['snapshot_id']} complete [{elapsed_ms}ms]: "
+            f"SCAN #{data['snapshot_id']} complete [{elapsed_ms}ms]{cache_note}: "
             f"{data['regions_indexed']} regions, {data['worktrees_indexed']} worktrees, "
             f"{data['sqlite_dbs_indexed']} SQLite DBs -> {data['db_path']}"
         )
@@ -423,6 +438,50 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         print(f"DRY-RUN RECLAMATION PLAN (snapshot #{data.get('snapshot_id')}, {elapsed_ms}ms):")
         for tier, info in sorted(data.get("tiers", {}).items()):
             print(f"  {tier:20s}  {info}")
+    elif cmd == "autopilot":
+        s = data["summary"]
+        print(
+            f"AUTOPILOT ({s['mode']}, {s['machine']}) [{elapsed_ms}ms]: "
+            f"reclaimed={format_bytes(s['total_reclaimed_bytes'])} "
+            f"(L1={s['l1_pruned_count']} items/{format_bytes(s['l1_reclaimed_bytes'])}, "
+            f"L1.5={s['l1_5_hibernated_count']} lanes/{format_bytes(s['l1_5_reclaimed_bytes'])}, "
+            f"L2-purged={s['l2_purged_count']})"
+        )
+        print(
+            f"  Free: {format_bytes(s['df_free_before_bytes'])} -> {format_bytes(s['df_free_after_bytes'])}  |  "
+            f"Active issues: {len(s['issues_active'])}  |  Auto-resolved: {len(s['issues_auto_resolved'])}"
+        )
+    elif cmd == "optimize-audit":
+        print(
+            f"STORAGE KERNEL AUDIT ({data['engine']}, free={format_bytes(data['df_free_bytes'])}, {elapsed_ms}ms): "
+            f"{data['finding_count']} finding(s), est. reclaim {format_bytes(data['estimated_reclaim_bytes'])}"
+        )
+        for f in data["findings"]:
+            print(f"  [{f['severity']:8s}] {f['title']}")
+            print(f"             Fix: {f['recommended_fix']}")
+    elif cmd == "issue":
+        if "issues" in data:
+            print(f"TRACKED ISSUES ({len(data['issues'])}, {elapsed_ms}ms):")
+            for r in data["issues"][-30:]:
+                print(
+                    f"  [{r.get('status','?'):6s}] [{r.get('severity','INFO'):8s}] "
+                    f"{r.get('id','?'):15s} ({r.get('scope','local')})  {r.get('title','')}"
+                )
+        else:
+            print(f"ISSUE [{elapsed_ms}ms]: {data}")
+    elif cmd == "task":
+        if "tasks" in data:
+            print(f"TRACKED TASKS ({len(data['tasks'])}, {elapsed_ms}ms):")
+            for t in data["tasks"]:
+                print(f"  [{t.get('status','?'):4s}] [{t.get('priority','P1')}] {t.get('id','?'):13s}  {t.get('title','')}")
+        else:
+            print(f"TASK [{elapsed_ms}ms]: {data}")
+    elif cmd == "install-agent":
+        print(
+            f"INSTALL-AGENT ({data.get('profile')}, {data.get('os')}/{data.get('engine')}) [{elapsed_ms}ms]: "
+            f"bin={data.get('bin_path')} units={len(data.get('units', data.get('planned_files', [])))} "
+            f"activated={data.get('activated', [])}"
+        )
     else:
         print(f"{cmd.upper()} [{elapsed_ms}ms]: {data}")
     for hint in hints:
@@ -451,6 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", parents=[common], help="Read-only index scan into local SQLite")
     p_scan.add_argument("--budget", type=float, default=2.0, help="Seconds per top-level region")
     p_scan.add_argument("--no-worktrees", action="store_true", help="Skip git worktree proofs")
+    p_scan.add_argument("--fast", action="store_true", help="Fast bounded hourly scan (<5s, <80 MB RAM)")
+    p_scan.add_argument("--no-cache", action="store_true", help="Bypass incremental mtime worktree cache")
 
     p_top = sub.add_parser("top", parents=[common], help="Top space consumers from latest snapshot")
     p_top.add_argument("--limit", type=int, default=15)
@@ -498,13 +559,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_p = sub.add_parser("purge", parents=[common], help="Phase 2 purge after 24h quarantine hold expires")
     p_p.add_argument("op_id")
 
-    sub.add_parser("reconcile", parents=[common], help="Reconcile any crashed PENDING/MOVED intents")
+    p_rec = sub.add_parser("reconcile", parents=[common], help="Reconcile any crashed PENDING/MOVED intents")
+    p_rec.add_argument("--min-age", type=int, default=900, help="Minimum intent age in seconds before reconciling (default 900s)")
 
     p_ar = sub.add_parser("archive-ref", parents=[common], help="Push verified same-repo refs/archive/* with gitleaks + fetch proof")
     p_ar.add_argument("path")
     p_ar.add_argument("--tenant", required=True)
     p_ar.add_argument("--remote", default="origin")
     p_ar.add_argument("--slug", default=None)
+
+    p_auto = sub.add_parser("autopilot", parents=[common], help="Fail-closed autonomous cleanup (L1 caches, L1.5 idle lanes, expired L2 purge, kernel audit)")
+    p_auto.add_argument("--apply", action="store_true", help="Apply mutations (default is dry-run)")
+    p_auto.add_argument("--min-idle-hours", type=float, default=48.0)
+    p_auto.add_argument("--min-hib-mib", type=int, default=100)
+    p_auto.add_argument("--cache-age-hours", type=float, default=24.0)
+    p_auto.add_argument("--max-lanes", type=int, default=25)
+    p_auto.add_argument("--machine", default=None)
+    p_auto.add_argument("--no-issues", action="store_true", help="Skip auto-filing local issues")
+
+    sub.add_parser("optimize-audit", parents=[common], help="Audit per-project storage kernels & daily GB multipliers")
+
+    p_iss = sub.add_parser("issue", parents=[common], help="Compounding issue ledger (universal + machine-local)")
+    isub = p_iss.add_subparsers(dest="issue_cmd", required=True)
+    il = isub.add_parser("list", parents=[common])
+    il.add_argument("--status", default="all", choices=["all", "open", "solved"])
+    il.add_argument("--scope", default="all", choices=["all", "repo", "local"])
+    io_p = isub.add_parser("open", parents=[common])
+    io_p.add_argument("--title", required=True)
+    io_p.add_argument("--severity", default="WARN")
+    io_p.add_argument("--category", default="storage")
+    io_p.add_argument("--detail", default="")
+    io_p.add_argument("--fix", default="")
+    io_p.add_argument("--fingerprint", default=None)
+    is_p = isub.add_parser("solve", parents=[common])
+    is_p.add_argument("issue_id")
+    is_p.add_argument("--resolution", required=True)
+    is_p.add_argument("--proof", default="")
+    is_p.add_argument("--test", default="")
+
+    p_tsk = sub.add_parser("task", parents=[common], help="Structured agent cleanup/optimization task queue")
+    tsub = p_tsk.add_subparsers(dest="task_cmd", required=True)
+    tl = tsub.add_parser("list", parents=[common])
+    tl.add_argument("--status", default="all", choices=["all", "open", "done"])
+    ta = tsub.add_parser("add", parents=[common])
+    ta.add_argument("--title", required=True)
+    ta.add_argument("--priority", default="P1")
+    ta.add_argument("--category", default="kernel-opt")
+    ta.add_argument("--acceptance", default="")
+    td = tsub.add_parser("done", parents=[common])
+    td.add_argument("task_id")
+    td.add_argument("--proof", default="")
+
+    p_inst = sub.add_parser("install-agent", parents=[common], help="Rebuildable 1-command installer for Linux systemd / macOS LaunchAgents")
+    p_inst.add_argument("--profile", required=True, help="linux-workstation|laptop | mac-server|mini | mac-client|client")
+    p_inst.add_argument("--home", default=None)
+    p_inst.add_argument("--no-enable", action="store_true", help="Write unit files without starting timers/LaunchAgents")
+    p_inst.add_argument("--force-policy", action="store_true", help="Overwrite existing policy.json")
+    p_inst.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -527,6 +638,8 @@ def main(argv: list[str] | None = None) -> int:
                 db_path=db_path,
                 budget_per_region_s=args.budget,
                 scan_worktrees=not args.no_worktrees,
+                fast=args.fast,
+                use_cache=not args.no_cache,
             )
         elif args.command == "top":
             data, hints = _cmd_top(db_path, args.limit)
@@ -552,31 +665,85 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
         elif args.command == "hibernate":
             store = LeaseStore(state_db)
-            data = hibernate_worktree(args.path, policy, store, tenant=args.tenant, dry_run=args.dry_run)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = hibernate_worktree(args.path, policy, store, tenant=args.tenant, dry_run=args.dry_run)
         elif args.command == "quarantine":
             store = LeaseStore(state_db)
-            data = quarantine_worktree(args.path, policy, store, tenant=args.tenant, hold_seconds=args.hold_seconds)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = quarantine_worktree(args.path, policy, store, tenant=args.tenant, hold_seconds=args.hold_seconds)
         elif args.command == "undo":
             store = LeaseStore(state_db)
-            data = undo_quarantine(args.op_id, store)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = undo_quarantine(args.op_id, store)
         elif args.command == "purge":
             store = LeaseStore(state_db)
-            data = purge_quarantine(args.op_id, store, policy=policy)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = purge_quarantine(args.op_id, store, policy=policy)
         elif args.command == "reconcile":
             store = LeaseStore(state_db)
-            data = {"reconciled": store.reconcile_crashed_intents()}
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = {"reconciled": store.reconcile_crashed_intents(min_age_s=args.min_age)}
         elif args.command == "archive-ref":
             store = LeaseStore(state_db)
             data = archive_git_ref(args.path, store, tenant=args.tenant, remote=args.remote, slug=args.slug)
+        elif args.command == "autopilot":
+            store = LeaseStore(state_db)
+            data = run_autopilot(
+                policy,
+                store,
+                apply=args.apply,
+                min_idle_hours=args.min_idle_hours,
+                min_hib_bytes=args.min_hib_mib * 1024 * 1024,
+                cache_age_hours=args.cache_age_hours,
+                max_lanes_per_run=args.max_lanes,
+                machine=args.machine,
+                file_issues=not args.no_issues,
+            )
+        elif args.command == "optimize-audit":
+            data = optimize_audit(policy)
+        elif args.command == "issue":
+            if args.issue_cmd == "list":
+                data = {"issues": list_issues(status=args.status, scope=args.scope)}
+            elif args.issue_cmd == "open":
+                data = open_or_bump_issue(
+                    title=args.title,
+                    severity=args.severity,
+                    category=args.category,
+                    detail=args.detail,
+                    fingerprint=args.fingerprint,
+                    recommended_fix=args.fix,
+                )
+            elif args.issue_cmd == "solve":
+                data = solve_issue(args.issue_id, args.resolution, proof=args.proof, regression_test=args.test)
+            else:
+                return 2
+        elif args.command == "task":
+            if args.task_cmd == "list":
+                data = {"tasks": list_tasks(status=args.status)}
+            elif args.task_cmd == "add":
+                data = add_task(args.title, priority=args.priority, category=args.category, acceptance=args.acceptance)
+            elif args.task_cmd == "done":
+                data = complete_task(args.task_id, proof=args.proof)
+            else:
+                return 2
+        elif args.command == "install-agent":
+            data = install_agent(
+                args.profile,
+                home_dir=args.home,
+                enable_schedulers=not args.no_enable,
+                overwrite_policy=args.force_policy,
+                dry_run=args.dry_run,
+            )
         else:
             return 2
-    except (SafetyRefusal, LeaseError, ArchiveError, FsOpError) as exc:
+    except (SafetyRefusal, LeaseError, ArchiveError, FsOpError, KeyError, ValueError) as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        code = getattr(exc, "exit_code", 2)
         if args.json:
-            print(dump_json_envelope(False, elapsed_ms, {"error": str(exc), "exit_code": exc.exit_code}, []))
+            print(dump_json_envelope(False, elapsed_ms, {"error": str(exc), "exit_code": code}, []))
         else:
-            print(f"REFUSED ({exc.exit_code}): {exc}")
-        return exc.exit_code
+            print(f"REFUSED ({code}): {exc}")
+        return code
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     if args.json:
