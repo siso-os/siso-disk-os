@@ -11,7 +11,7 @@ from disk_os.archive import ArchiveError, archive_git_ref
 from disk_os.autopilot import optimize_audit, run_autopilot
 from disk_os.btrfs import detect_engine
 from disk_os.fleet import install_agent
-from disk_os.fleet_plane import build_heartbeat, collect_fleet, render_fleet_html
+from disk_os.fleet_plane import VERSION, build_heartbeat, collect_fleet, render_fleet_html
 from disk_os.fs_ops import FsOpError, run_lock
 from disk_os.kernels import clone_deps, compact_sqlite
 from disk_os.leases import LeaseError, LeaseStore, default_lease_db
@@ -523,7 +523,7 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         print(
             f"HEARTBEAT ({data.get('node')}, {data.get('role')}, {data.get('os')}/{data.get('fs')}) [{elapsed_ms}ms]: "
             f"free={data['disk']['free_gb']:.1f}G struct={data['disk']['free_struct_gb']:.1f}G "
-            f"floor={data['disk']['floor_gb']:.0f}G burn7d={data['burn']['gbpd_7d']:.2f}G/d ttf={data['burn']['days_to_floor']:.1f}d"
+            f"floor={data['disk']['floor_gb']:.0f}G burn7d={data['burn']['gbpd_7d']:.2f}G/d ttf={'learning' if data['burn']['days_to_floor'] < 0 else format(data['burn']['days_to_floor'], '.1f') + 'd'}"
         )
     elif cmd == "fleet":
         if "html" in data:
@@ -533,12 +533,13 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             for n in data.get("nodes", []):
                 hb = n.get("heartbeat")
                 if not hb:
-                    print(f"  {n.get('node','?'):12s}  OFFLINE ({n.get('status')})")
+                    state = "NOT ENROLLED" if n.get("status") == "not-enrolled" else f"OFFLINE ({n.get('status')})"
+                    print(f"  {n.get('node','?'):12s}  {state}")
                 else:
                     print(
                         f"  {hb['node']:12s}  {hb['role']:17s}  free={hb['disk']['free_gb']:5.1f}G "
                         f"(struct={hb['disk']['free_struct_gb']:5.1f}G, floor={hb['disk']['floor_gb']:.0f}G)  "
-                        f"burn={hb['burn']['gbpd_7d']:4.2f}G/d  ttf={hb['burn']['days_to_floor']:5.1f}d  p1={hb['ap']['p1']}"
+                        f"burn={hb['burn']['gbpd_7d']:4.2f}G/d  ttf={'learning' if hb['burn']['days_to_floor'] < 0 else format(hb['burn']['days_to_floor'], '5.1f') + 'd'}  p1={hb['ap']['p1']}"
                     )
     else:
         print(f"{cmd.upper()} [{elapsed_ms}ms]: {data}")
@@ -561,6 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", default=None, help="Path to local index.sqlite")
     parser.add_argument("--state-db", default=None, help="Path to local lease/intent state.sqlite")
     parser.add_argument("--json", action="store_true", default=False, help="Emit strict JSON envelope")
+    parser.add_argument("--version", action="version", version=f"siso-disk {VERSION}")
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", parents=[common], help="1-second storage and metadata health audit")

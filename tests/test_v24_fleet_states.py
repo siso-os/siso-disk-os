@@ -1,0 +1,130 @@
+"""FLEET-100X R1: the page says STALE, learning, old version and not enrolled instead of a green guess."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from disk_os.fleet_plane import (
+    VERSION,
+    _next_action_for_hb,
+    collect_fleet,
+    compute_burn_metrics,
+    render_fleet_html,
+    validate_heartbeat,
+)
+from disk_os.policy import Policy
+
+
+def _hb(**over: object) -> dict:
+    hb = {
+        "v": 1, "node": "n1", "role": "linux-workstation", "os": "linux", "fs": "btrfs",
+        "ts": int(time.time()), "scan_age_s": 600, "ver": VERSION,
+        "disk": {"total_gb": 367.1, "free_gb": 59.4, "free_struct_gb": 59.4, "floor_gb": 23.0},
+        "mem": {"avail_pct": 35.0, "swap_gb": 0.0, "psi10": 1.0},
+        "vm": {"sparse_gb": 0.0, "reclaim_est_gb": 0.0},
+        "db": {"largest_gb": 1.0, "freelist_pct": 0},
+        "wt": {"n": 10, "idle48": 0, "hib_gb": 0.0},
+        "burn": {"gbpd_24h": 0.0, "gbpd_7d": 0.0, "days_to_floor": 999.0},
+        "ap": {"last_ok_h": 1.0, "reclaimed_gb_24h": 0.0, "p1": 0},
+    }
+    for path, val in over.items():
+        if "__" in path:
+            sec, key = path.split("__")
+            hb[sec][key] = val
+        else:
+            hb[path] = val
+    return hb
+
+
+def _page(*hbs: dict, extra: list | None = None) -> str:
+    nodes = [{"node": h["node"], "status": "ok", "heartbeat": h} for h in hbs] + (extra or [])
+    return render_fleet_html({"ts": 0, "node_count": len(nodes), "online_count": len(hbs), "nodes": nodes,
+                              "not_enrolled_count": sum(1 for n in (extra or []) if n["status"] == "not-enrolled")})
+
+
+class FleetStatesTests(unittest.TestCase):
+    def test_one_sample_is_learning_not_999_days(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = os.path.join(tmp, "history.jsonl")
+            with open(hp, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": int(time.time()) - 60, "free_gb": 59.4, "free_struct_gb": 59.4}) + "\n")
+            burn = compute_burn_metrics(free_gb=59.4, floor_gb=23.0, history_path=hp)
+        self.assertEqual(burn["days_to_floor"], -1.0)
+        hb = _hb(burn__days_to_floor=-1.0)
+        self.assertTrue(validate_heartbeat(hb)[0])
+        page = _page(hb)
+        self.assertIn("BURN: LEARNING", page)
+        self.assertNotIn("BREACH", page)  # -1 must never read as "under 2 days"
+        self.assertNotIn("999.0", page)
+        self.assertNotIn("TTF", page)
+        self.assertEqual(_next_action_for_hb(hb)[1], "ok")
+
+    def test_below_floor_is_never_learning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            burn = compute_burn_metrics(free_gb=10.0, floor_gb=23.0, history_path=os.path.join(tmp, "none.jsonl"))
+        self.assertEqual(burn["days_to_floor"], 0.0)
+
+    def test_stale_scan_turns_card_red_and_names_the_fix(self) -> None:
+        hb = _hb(scan_age_s=5 * 3600)
+        page = _page(hb)
+        self.assertIn("SCAN STALE (5h)", page)
+        self.assertIn(">STALE<", page)
+        self.assertNotIn("All clear", page)
+        act, sev = _next_action_for_hb(hb)
+        self.assertEqual(sev, "warn")
+        self.assertIn("doctor", act)
+        self.assertIn("NO SCAN", _page(_hb(scan_age_s=-1)))
+
+    def test_version_skew_is_flagged(self) -> None:
+        self.assertIn("OLD v2.3.0", _page(_hb(ver="2.3.0")))
+        self.assertNotIn("OLD v", _page(_hb()))
+
+    def test_not_enrolled_nodes_are_listed_not_fetched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "fleet.json")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                # an ssh target that would hang if it were dialled: enrolled=false must skip it
+                json.dump({"nodes": [{"id": "client-mac", "ssh": "203.0.113.9", "enrolled": False}]}, fh)
+            t0 = time.time()
+            fl = collect_fleet(Policy(policy_source="test-policy"), fleet_config_path=cfg)
+            self.assertLess(time.time() - t0, 2.0)
+        self.assertEqual(fl["not_enrolled_count"], 1)
+        self.assertEqual(fl["nodes"][0]["status"], "not-enrolled")
+        page = render_fleet_html(fl)
+        self.assertIn("NOT ENROLLED", page)
+        self.assertIn("0/0 online &middot; 1 not enrolled", page)
+        self.assertNotIn("OFFLINE", page)
+
+
+    def test_dir_named_logs_is_not_prunable(self) -> None:
+        # A client's release scripts lived in builder/logs/ (PROJECT-KERNELS §9): a name is never a class.
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = os.path.join(tmp, "builder", "logs")
+            os.makedirs(logs)
+            with open(os.path.join(logs, "release-go.sh"), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            pol = Policy(policy_source="test-policy")
+            self.assertNotIn(pol.classify(logs)[0], ("L1", "L1.5", "L2"))
+            self.assertNotIn(pol.classify(os.path.join(logs, "release-go.sh"))[0], ("L1", "L1.5", "L2"))
+
+    def test_mac_profiles_declare_chrome_code_sign_clone_only_on_darwin(self) -> None:
+        from disk_os import fleet as fleet_mod
+
+        for prof in ("mac-client", "mac-server"):
+            caches = fleet_mod.build_profile_policy(prof, "/Users/x")["cache_paths"]
+            clones = [c for c in caches if c.endswith("com.google.Chrome.code_sign_clone")]
+            if fleet_mod.platform.system() == "Darwin":
+                self.assertEqual(len(clones), 1)
+                self.assertTrue(clones[0].startswith("/"))
+            else:
+                self.assertEqual(clones, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
