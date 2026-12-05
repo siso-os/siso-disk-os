@@ -18,7 +18,7 @@ from disk_os.policy import Policy
 from disk_os.pressure import collect_pressure
 from disk_os.tracker import _read_jsonl, default_runs_log_path, list_issues
 
-VERSION = "2.4.0"
+VERSION = "2.4.2"
 STALE_SCAN_S = 3 * 3600  # hourly scan timer missed 3 runs
 LEARN_MIN_SAMPLES = 6  # Theil-Sen is robust on few points, but not on one or two
 LEARN_MIN_SPAN_S = 12 * 3600
@@ -553,6 +553,8 @@ def _next_action_for_hb(hb: dict[str, Any]) -> tuple[str, str]:
         return ("siso-disk autopilot --apply (below floor)", "crit")
     if _scan_stale(hb):
         return ("Scans stopped: run siso-disk doctor on this node and check its timers", "warn")
+    if float(hb["disk"]["free_gb"]) < float(hb["disk"]["floor_gb"]) * 1.4:
+        return (f"siso-disk blame (within 40% of the {float(hb['disk']['floor_gb']):.0f} GiB floor)", "warn")
     if 0 <= float(hb["burn"]["days_to_floor"]) < 7.0:
         return (f"siso-disk blame (floor in {float(hb['burn']['days_to_floor']):.1f} days)", "warn")
     if float(hb["vm"]["reclaim_est_gb"]) >= 4.0:
@@ -625,7 +627,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
                 pill_cls, pill_txt = "badge-crit", "BREACH" if free_gb < floor_gb else f"TTF {ttf:.1f}d"
             elif free_gb < floor_gb * 1.4 or 0 <= ttf < 7.0:
                 bar_var = "var(--warning)"
-                pill_cls, pill_txt = "badge-warn", f"TTF {ttf:.1f}d"
+                pill_cls, pill_txt = "badge-warn", ("NEAR FLOOR" if learning or ttf >= 7.0 else f"TTF {ttf:.1f}d")
             else:
                 bar_var = "var(--success)"
                 pill_cls, pill_txt = "badge-ok", "HEALTHY" if (learning or ttf >= 90) else f"TTF {ttf:.0f}d"
