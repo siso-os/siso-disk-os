@@ -30,7 +30,13 @@ DEFAULT_HIBERNATION_DIRS = (
 
 
 def _expand(path: str) -> str:
-    return os.path.normpath(os.path.expanduser(path))
+    expanded = os.path.normpath(os.path.expanduser(path))
+    if os.path.exists(expanded):
+        try:
+            return os.path.realpath(expanded)
+        except OSError:
+            pass
+    return expanded
 
 
 @dataclass(frozen=True)
@@ -69,7 +75,7 @@ class Policy:
             return cls(
                 scan_roots=(home,),
                 sacred_paths=default_sacred,
-                cache_paths=(os.path.join(home, ".cache"),),
+                cache_paths=(),
                 policy_source="builtin-default",
             )
 

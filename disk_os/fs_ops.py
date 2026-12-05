@@ -1,13 +1,18 @@
 """Descriptor-pinned filesystem operations backed by host-compiled siso_fs_helper."""
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import platform
 import shutil
+import stat as stat_mod
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -146,6 +151,108 @@ def safe_rmdir_tree(
     return safe_rmdir_beneath(parent_dir, child_name, expected_dev, expected_ino)
 
 
+def _posix_safe_rmdir_beneath(
+    anchor_dir: str,
+    rel_path: str,
+    expected_dev: int,
+    expected_ino: int,
+) -> dict[str, Any]:
+    """Descriptor-pinned O_NOFOLLOW recursive delete for macOS / non-Linux POSIX hosts."""
+    if os.path.isabs(rel_path) or not rel_path:
+        raise FsOpError(f"rel_path must be relative and non-empty: {rel_path!r}", 2)
+    parts = [p for p in rel_path.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise FsOpError(f"path traversal refused: {rel_path!r}", 2)
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    def _open_child_dir(pfd: int, name: str, dev_pin: int) -> int:
+        try:
+            cfd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=pfd)
+        except OSError as exc:
+            raise FsOpError(f"refused non-dir or symlink component {name!r}: {exc}", 2) from exc
+        st = os.fstat(cfd)
+        if st.st_dev != dev_pin:
+            os.close(cfd)
+            raise FsOpError(f"cross-device/mount boundary refused at {name!r}", 2)
+        return cfd
+
+    def _drain_dir_fd(dfd: int, dev_pin: int) -> int:
+        removed = 0
+        # Collect entry names from fd; os.listdir(fd) works on Linux & macOS.
+        for name in os.listdir(dfd):
+            if name in (".", ".."):
+                continue
+            st = os.lstat(name, dir_fd=dfd)
+            if stat_mod.S_ISLNK(st.st_mode):
+                os.unlink(name, dir_fd=dfd)
+                removed += 1
+            elif stat_mod.S_ISDIR(st.st_mode):
+                if st.st_dev != dev_pin:
+                    raise FsOpError(f"cross-device mount refused inside {name!r}", 2)
+                cfd = _open_child_dir(dfd, name, dev_pin)
+                try:
+                    removed += _drain_dir_fd(cfd, dev_pin)
+                finally:
+                    os.close(cfd)
+                os.rmdir(name, dir_fd=dfd)
+                removed += 1
+            else:
+                os.unlink(name, dir_fd=dfd)
+                removed += 1
+        return removed
+
+    anchor_fd = os.open(anchor_dir, os.O_RDONLY | o_dir | o_nofollow)
+    cur_fd = anchor_fd
+    opened: list[int] = [anchor_fd]
+    try:
+        ast = os.fstat(anchor_fd)
+        if ast.st_dev != expected_dev:
+            raise FsOpError("anchor_dir st_dev mismatch", 4)
+        for comp in parts[:-1]:
+            nxt = _open_child_dir(cur_fd, comp, expected_dev)
+            opened.append(nxt)
+            cur_fd = nxt
+        leaf = parts[-1]
+        lst = os.lstat(leaf, dir_fd=cur_fd)
+        if stat_mod.S_ISLNK(lst.st_mode) or not stat_mod.S_ISDIR(lst.st_mode):
+            raise FsOpError(f"target {rel_path!r} is not a real directory", 2)
+        if lst.st_dev != expected_dev or lst.st_ino != expected_ino:
+            raise FsOpError("target (dev, ino) changed before delete (TOCTOU)", 4)
+        tfd = _open_child_dir(cur_fd, leaf, expected_dev)
+        try:
+            tst = os.fstat(tfd)
+            if tst.st_dev != expected_dev or tst.st_ino != expected_ino:
+                raise FsOpError("opened target (dev, ino) mismatch (TOCTOU)", 4)
+            removed = _drain_dir_fd(tfd, expected_dev)
+        finally:
+            os.close(tfd)
+        os.rmdir(leaf, dir_fd=cur_fd)
+        return {"ok": True, "removed": removed + 1, "engine": "posix-dirfd"}
+    finally:
+        for fd in reversed(opened):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def run_lock(lock_path: str) -> Iterator[None]:
+    """Exclusive process lock preventing concurrent reconcile/autopilot/mutator races (P1-5)."""
+    os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def safe_rmdir_beneath(
     anchor_dir: str,
     rel_path: str,
@@ -153,6 +260,8 @@ def safe_rmdir_beneath(
     expected_ino: int,
 ) -> dict[str, Any]:
     """Anchor full relative-path resolution at anchor_dir with RESOLVE_BENEATH|NO_SYMLINKS|NO_XDEV."""
+    if sys.platform != "linux":
+        return _posix_safe_rmdir_beneath(anchor_dir, rel_path, expected_dev, expected_ino)
     return _run_helper(
         [
             "safe-rmdir-beneath",

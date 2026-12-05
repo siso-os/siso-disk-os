@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 460" width="960" height="460" role="img" aria-label="SISO Disk OS Live Terminal Demo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="460" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="458" rx="15" fill="none" stroke="#1f2937" stroke-width="2"/>
+  <rect x="24" y="20" width="912" height="3" rx="1.5" fill="url(#accent)"/>
+
+  <!-- Header -->
+  <text x="32" y="54" fill="#f9fafb" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700">SISO Disk OS (siso-disk)</text>
+  <text x="32" y="76" fill="#9ca3af" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13">Fail-closed, kernel-native storage observability, multi-owner leases, L1.5 hibernation &amp; proof-carrying archival</text>
+
+  <!-- Badges -->
+  <rect x="650" y="34" width="132" height="24" rx="12" fill="#064e3b" stroke="#10b981"/>
+  <text x="716" y="50" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11" font-weight="700">0 PYPI DEPS · MIT</text>
+  <rect x="792" y="34" width="144" height="24" rx="12" fill="#172554" stroke="#3b82f6"/>
+  <text x="864" y="50" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11" font-weight="700">BTRFS · APFS · POSIX</text>
+
+  <!-- Terminal Window -->
+  <rect x="32" y="96" width="590" height="336" rx="10" fill="#030712" stroke="#1f2937"/>
+  <circle cx="52" cy="114" r="5" fill="#ef4444"/>
+  <circle cx="68" cy="114" r="5" fill="#f59e0b"/>
+  <circle cx="84" cy="114" r="5" fill="#10b981"/>
+  <text x="106" y="118" fill="#6b7280" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">siso-disk — kernel-native · zero sudo · &lt;25ms</text>
+  <line x1="32" y1="130" x2="622" y2="130" stroke="#1f2937"/>
+
+  <g font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5">
+    <text x="48" y="152" fill="#34d399" font-weight="700">$ siso-disk doctor</text>
+    <text x="462" y="152" fill="#6b7280"># 6ms, zero sudo</text>
+    <text x="48" y="172" fill="#e5e7eb">HEALTH SCORE: 88/100 (HEALTHY)  [6ms]</text>
+    <text x="48" y="190" fill="#9ca3af">  Engine: btrfs (/) | Free: <tspan fill="#34d399" font-weight="700">68.4 GiB</tspan> | Unalloc: <tspan fill="#34d399" font-weight="700">18.0 GiB</tspan> | reclaim=1</text>
+    <text x="48" y="208" fill="#fbbf24">  [WARN -4] ignored-env-in-worktrees  18 .env files held safely at L4</text>
+
+    <text x="48" y="236" fill="#34d399" font-weight="700">$ siso-disk hibernate ./lanes/feat-ui</text>
+    <text x="48" y="254" fill="#9ca3af">  L1.5 SHED: node_modules, .next (<tspan fill="#38bdf8" font-weight="700">1.42 GiB reclaimed</tspan>)</text>
+    <text x="48" y="272" fill="#9ca3af">  KEPT: .git, 4 unstaged edits, .env, tracked dist/ fixture (INV-03)</text>
+
+    <text x="48" y="300" fill="#34d399" font-weight="700">$ siso-disk quarantine ./lanes/merged-pr</text>
+    <text x="48" y="318" fill="#9ca3af">  PROOF: openat2(NO_SYMLINKS|NO_XDEV) + renameat2(NOREPLACE)</text>
+    <text x="48" y="336" fill="#9ca3af">  HOLD: 24h journaled in state.sqlite | receipt: <tspan fill="#a78bfa">rcpt_01jfa9...</tspan></text>
+
+    <text x="48" y="364" fill="#34d399" font-weight="700">$ siso-disk undo op_8b21c4</text>
+    <text x="48" y="382" fill="#34d399">  RESTORED in 4ms (exact same inode preserved)</text>
+
+    <text x="48" y="410" fill="#6b7280">35/35 real-FS adversarial tests PASS (loopback Btrfs · Restic · gitleaks)</text>
+  </g>
+
+  <!-- Right Column: 6-Tier Safety Matrix -->
+  <rect x="640" y="96" width="288" height="336" rx="10" fill="#0f172a" stroke="#1f2937"/>
+  <text x="658" y="122" fill="#f9fafb" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700">6-Tier Fail-Closed Safety Matrix</text>
+  <line x1="640" y1="134" x2="928" y2="134" stroke="#1f2937"/>
+
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">
+    <rect x="656" y="146" width="38" height="20" rx="4" fill="#450a0a" stroke="#ef4444"/>
+    <text x="675" y="160" text-anchor="middle" fill="#fca5a5" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">L0</text>
+    <text x="704" y="160" fill="#f3f4f6" font-weight="700">Sacred</text>
+    <text x="752" y="160" fill="#9ca3af">· Hard deny (wins all ties)</text>
+
+    <rect x="656" y="182" width="38" height="20" rx="4" fill="#064e3b" stroke="#10b981"/>
+    <text x="675" y="196" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">L1</text>
+    <text x="704" y="196" fill="#f3f4f6" font-weight="700">Caches</text>
+    <text x="752" y="196" fill="#9ca3af">· Declared prunes only</text>
+
+    <rect x="656" y="218" width="38" height="20" rx="4" fill="#0c4a6e" stroke="#38bdf8"/>
+    <text x="675" y="232" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">L1.5</text>
+    <text x="704" y="232" fill="#f3f4f6" font-weight="700">Hibernate</text>
+    <text x="766" y="232" fill="#9ca3af">· Shed build dirs safely</text>
+
+    <rect x="656" y="254" width="38" height="20" rx="4" fill="#1e1b4b" stroke="#818cf8"/>
+    <text x="675" y="268" text-anchor="middle" fill="#c7d2fe" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">L2</text>
+    <text x="704" y="268" fill="#f3f4f6" font-weight="700">GitHub</text>
+    <text x="752" y="268" fill="#9ca3af">· refs/archive/* + 24h hold</text>
+
+    <rect x="656" y="290" width="38" height="20" rx="4" fill="#451a03" stroke="#f59e0b"/>
+    <text x="675" y="304" text-anchor="middle" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">L3</text>
+    <text x="704" y="304" fill="#f3f4f6" font-weight="700">Vault 2.0</text>
+    <text x="762" y="304" fill="#9ca3af">· Restic --append-only</text>
+
+    <rect x="656" y="326" width="38" height="20" rx="4" fill="#1f2937" stroke="#6b7280"/>
+    <text x="675" y="340" text-anchor="middle" fill="#d1d5db" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">L4</text>
+    <text x="704" y="340" fill="#f3f4f6" font-weight="700">Hold</text>
+    <text x="738" y="340" fill="#9ca3af">· Dirty / .env / unknown</text>
+  </g>
+
+  <line x1="656" y1="364" x2="912" y2="364" stroke="#1f2937"/>
+  <text x="658" y="384" fill="#9ca3af" font-family="ui-monospace, monospace" font-size="10.5">INVARIANTS: INV-01 .. INV-09</text>
+  <text x="658" y="402" fill="#9ca3af" font-family="ui-monospace, monospace" font-size="10.5">SKILL: 18-line drop-in SKILL.md</text>
+  <text x="658" y="420" fill="#34d399" font-family="ui-monospace, monospace" font-size="10.5">siso-os/siso-disk-os</text>
+</svg>

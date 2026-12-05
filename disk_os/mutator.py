@@ -10,7 +10,7 @@ from typing import Any
 from disk_os.fs_ops import FsOpError, safe_rename, safe_rmdir_beneath, safe_rmdir_tree, statx_info
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.policy import Policy
-from disk_os.scanner import _is_sensitive_ignored, discover_live_proc_paths
+from disk_os.scanner import _is_sensitive_ignored, discover_live_proc_paths, discover_service_referenced_paths
 
 QUARANTINE_HOLD_S = 24 * 3600
 PRIMARY_PROTECTED_NAMES = frozenset({"main", "live", "lander", "read-trunk", "ci-runner"})
@@ -43,12 +43,15 @@ def _git_strict(repo: str, args: list[str], binary: bool = False, timeout: float
 
 
 def _exhaustive_secret_and_l0_scan(root: str, policy: Policy) -> tuple[int, str | None]:
-    """Full-depth descriptor walk (no depth cap) detecting ignored secrets/DBs and nested L0 paths."""
+    """Full-depth descriptor walk (fail-closed on unreadable dirs, P2-10) detecting secrets/DBs and L0 paths."""
     secrets = 0
     l0_hit: str | None = None
-    for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
+
+    def _on_walk_err(err: OSError) -> None:
+        raise SafetyRefusal(f"fail-closed: unreadable directory during safety scan: {err}", 4)
+
+    for cur, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=_on_walk_err):
         if cur != root and (".git" in dirs or ".git" in files):
-            # Refuse or detect nested repos separately; do not mistake nested .git internals for secrets.
             dirs[:] = [d for d in dirs if d != ".git"]
         else:
             dirs[:] = [d for d in dirs if d != ".git"]
@@ -108,6 +111,20 @@ def _mutation_preflight(
             f"L4 refusal (INV-02): {secrets} ignored secret/DB file(s) in {real_path}", 4
         )
 
+    # P2-1: Refuse quarantine if git reports ANY ignored file outside allowlisted regenerable build dirs!
+    ign_raw = _git_strict(real_path, ["status", "--porcelain=v1", "--ignored=matching", "-z"], binary=True)
+    assert isinstance(ign_raw, bytes)
+    hib_allow = set(policy.hibernation_dirs)
+    for item in ign_raw.split(b"\x00"):
+        if not item.startswith(b"!! "):
+            continue
+        rel_ign = item[3:].decode("utf-8", errors="surrogateescape").strip("/")
+        top = rel_ign.split("/", 1)[0]
+        if top not in hib_allow and os.path.basename(rel_ign) not in hib_allow:
+            raise SafetyRefusal(
+                f"L4 refusal (P2-1): non-allowlist ignored path {rel_ign!r} in {real_path}", 4
+            )
+
     unp_str = str(_git_strict(real_path, ["rev-list", "--count", "HEAD", "--not", "--remotes"])).strip()
     unpushed = int(unp_str)
     return {"head_oid": head_oid, "branch": branch, "unpushed": unpushed}
@@ -144,6 +161,9 @@ def quarantine_worktree(
     live_paths = discover_live_proc_paths()
     if any(lp == real_path or lp.startswith(real_path + os.sep) for lp in live_paths):
         raise LeaseError(f"live process holds open fd/cwd in {real_path}", 3)
+    service_refs = discover_service_referenced_paths()
+    if any(sp == real_path or sp.startswith(real_path + os.sep) for sp in service_refs):
+        raise LeaseError(f"installed systemd/LaunchAgent service references {real_path}", 3)
 
     pre = _mutation_preflight(real_path, policy, require_linked_worktree=require_linked_worktree)
     if pre["unpushed"] > 0:
@@ -380,10 +400,43 @@ def _git_tracked_and_gitlinks(real_path: str) -> tuple[set[bytes], set[bytes]]:
     return (tracked, gitlinks)
 
 
+def _git_is_ignored_and_no_untracked(real_path: str, rel_str: str, untracked_b: set[bytes]) -> tuple[bool, str]:
+    """P1-2: Candidate build dir MUST be explicitly gitignored and contain zero non-ignored untracked files."""
+    rel_b = rel_str.encode("utf-8", errors="surrogateescape")
+    rel_prefix_b = rel_b + b"/"
+    if rel_b in untracked_b or any(u.startswith(rel_prefix_b) for u in untracked_b):
+        return (False, "contains-untracked-non-ignored-files")
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", real_path, "--no-optional-locks", "check-ignore", "-q", "--", rel_str],
+            capture_output=True,
+            timeout=5.0,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return (False, "check-ignore-failed")
+    if proc.returncode != 0:
+        return (False, "not-gitignored")
+    return (True, "ok")
+
+
+def _git_untracked_paths(real_path: str) -> set[bytes]:
+    st_raw = _git_strict(real_path, ["status", "--porcelain=v1", "-z", "-uall"], binary=True)
+    assert isinstance(st_raw, bytes)
+    out: set[bytes] = set()
+    for item in st_raw.split(b"\x00"):
+        if item.startswith(b"?? "):
+            out.add(item[3:])
+    return out
+
+
 def _discover_safe_hibernation_candidates(
     real_path: str, policy: Policy, tracked: set[bytes], gitlinks: set[bytes]
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     wt_dev = os.lstat(real_path).st_dev
+    untracked_b = _git_untracked_paths(real_path)
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
 
@@ -437,11 +490,23 @@ def _discover_safe_hibernation_candidates(
                 skipped.append({"path": cand, "reason": "contains-tracked-files"})
                 continue
 
+            # P1-2: Must be explicitly gitignored and contain zero non-ignored untracked work!
+            ok_ign, ign_why = _git_is_ignored_and_no_untracked(real_path, rel_str, untracked_b)
+            if not ok_ign:
+                skipped.append({"path": cand, "reason": ign_why})
+                continue
+
             cand_st = os.lstat(cand)
             safe = True
             skip_reason = ""
             total_bytes = 0
-            for sr, sds, sfs in os.walk(cand, topdown=True, followlinks=False):
+            walk_failed = False
+
+            def _cand_err(_err: OSError) -> None:
+                nonlocal walk_failed
+                walk_failed = True
+
+            for sr, sds, sfs in os.walk(cand, topdown=True, followlinks=False, onerror=_cand_err):
                 if ".git" in sds or ".git" in sfs:
                     safe = False
                     skip_reason = "contains-nested-git"
@@ -487,6 +552,9 @@ def _discover_safe_hibernation_candidates(
                 if not safe:
                     break
 
+            if walk_failed:
+                skipped.append({"path": cand, "reason": "unreadable-descendant"})
+                continue
             if not safe:
                 skipped.append({"path": cand, "reason": skip_reason})
                 continue
@@ -526,6 +594,9 @@ def hibernate_worktree(
     live_paths = discover_live_proc_paths()
     if any(lp == real_path or lp.startswith(real_path + os.sep) for lp in live_paths):
         raise LeaseError(f"live process holds open fd/cwd in {real_path}", 3)
+    service_refs = discover_service_referenced_paths()
+    if any(sp == real_path or sp.startswith(real_path + os.sep) for sp in service_refs):
+        raise LeaseError(f"installed systemd/LaunchAgent service references {real_path}", 3)
 
     tracked, gitlinks = _git_tracked_and_gitlinks(real_path)
     candidates, skipped = _discover_safe_hibernation_candidates(real_path, policy, tracked, gitlinks)
@@ -573,7 +644,25 @@ def hibernate_worktree(
 
         store.update_intent(op_id, "PENDING", "DONE", "ACTIVE")
     except Exception:
-        store.update_intent(op_id, "PENDING", "ROLLED_BACK", "ACTIVE")
+        if removed_paths:
+            # P2-8: Partial deletion already happened; record partial receipt and do NOT label ROLLED_BACK!
+            store.update_intent(op_id, "PENDING", "PARTIAL_FAIL", "ACTIVE")
+            try:
+                store.record_receipt(
+                    tenant=tenant,
+                    action="HIBERNATE_L1_5_PARTIAL",
+                    level="L1.5",
+                    path=real_path,
+                    dest_kind="regenerable-build-dirs",
+                    dest_ref=f"{len(removed_paths)} dirs ({reclaimed_bytes} B) before error",
+                    restore_cmd=f"cd {real_path} && pnpm install",
+                    proofs=[{"check": "partial-hibernation", "removed": removed_paths}],
+                    intent_id=op_id,
+                )
+            except Exception:
+                pass
+        else:
+            store.update_intent(op_id, "PENDING", "ROLLED_BACK", "ACTIVE")
         raise
 
     if removed_paths:

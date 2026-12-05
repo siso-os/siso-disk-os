@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Fail-open (<20ms) SessionStart / SessionEnd workspace lease hook for Claude Code & Codex.
+
+P1-6 & P2-9 hardened:
+- Walks ancestor PIDs past short-lived wrapper shells (sh/bash/dash/zsh/env) to lease the real host agent PID.
+- Uses O_NOFOLLOW + chmod 0700 token directory + per-(owner_kind, session_id, host_pid) token files.
+- Settles any prior token cleanly on session resume instead of orphaning leases.
+- Always exits 0 so hook errors can never interrupt an agent session.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+WRAPPER_COMMS = frozenset({"sh", "bash", "dash", "zsh", "fish", "ksh", "env", "timeout", "nice"})
+
+
+def _find_git_root(cwd: str) -> str | None:
+    cur = os.path.realpath(cwd)
+    for _ in range(16):
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _parent_and_comm(pid: int) -> tuple[int, str] | None:
+    if pid <= 1:
+        return None
+    if os.path.isdir("/proc"):
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            lparen = raw.find("(")
+            rparen = raw.rfind(")")
+            if lparen < 0 or rparen < 0:
+                return None
+            comm = raw[lparen + 1 : rparen].strip()
+            fields = raw[rparen + 2 :].split()
+            ppid = int(fields[1])
+            return (ppid, comm)
+        except (OSError, IndexError, ValueError):
+            return None
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        ).strip()
+        if not out:
+            return None
+        parts = out.split(None, 1)
+        return (int(parts[0]), os.path.basename(parts[1].strip()))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def _resolve_host_agent_pid() -> int:
+    """Walk up past transient `sh -c` hook wrappers to the long-lived Claude/Codex/T3 process."""
+    cur = os.getppid()
+    seen: set[int] = set()
+    for _ in range(10):
+        if cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        info = _parent_and_comm(cur)
+        if info is None:
+            break
+        ppid, comm = info
+        if comm.lower() not in WRAPPER_COMMS:
+            return cur
+        if ppid <= 1:
+            return cur
+        cur = ppid
+    return os.getppid()
+
+
+def _token_file(owner_kind: str, session_id: str, host_pid: int) -> str:
+    state_dir = os.path.join(
+        os.environ.get("XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state")),
+        "siso-disk",
+        "session-tokens",
+    )
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+    digest = hashlib.sha256(f"{owner_kind}:{session_id}:{host_pid}".encode("utf-8")).hexdigest()[:24]
+    return os.path.join(state_dir, f"{owner_kind}-{digest}.tok")
+
+
+def _read_token_nofollow(path: str) -> str | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        return os.read(fd, 512).decode("utf-8", errors="ignore").strip() or None
+    finally:
+        os.close(fd)
+
+
+def _write_token_nofollow(path: str, tok: str) -> None:
+    o_nf = getattr(os, "O_NOFOLLOW", 0)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nf, 0o600)
+    try:
+        os.write(fd, tok.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        return 0
+    action = sys.argv[1]
+    owner_kind = sys.argv[2]
+    siso_disk = shutil.which("siso-disk") or os.path.expanduser("~/.local/bin/siso-disk")
+    if not os.path.exists(siso_disk):
+        return 0
+
+    try:
+        raw = sys.stdin.read(65536)
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        payload = {}
+
+    host_pid = _resolve_host_agent_pid()
+    session_id = str(
+        payload.get("session_id")
+        or payload.get("sessionId")
+        or os.environ.get("T3CODE_THREAD_ID")
+        or f"pid-{host_pid}"
+    )
+    cwd = str(payload.get("cwd") or os.getcwd())
+    tok_path = _token_file(owner_kind, session_id, host_pid)
+
+    try:
+        if action == "acquire":
+            wt = _find_git_root(cwd)
+            if not wt:
+                return 0
+            if os.path.basename(wt) in ("main", "live", "lander", "read-trunk"):
+                return 0
+            # On resume/compact, renew existing token instead of leaking a duplicate lease!
+            existing = _read_token_nofollow(tok_path)
+            if existing:
+                ren = subprocess.run(
+                    [siso_disk, "lease", "renew", "--token", existing, "--ttl", "14400", "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if ren.returncode == 0:
+                    return 0
+            proc = subprocess.run(
+                [
+                    siso_disk,
+                    "lease",
+                    "acquire",
+                    "--path",
+                    wt,
+                    "--owner-kind",
+                    owner_kind,
+                    "--owner-id",
+                    session_id[:120],
+                    "--pid",
+                    str(host_pid),
+                    "--ttl",
+                    "14400",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if proc.returncode == 0:
+                out = json.loads(proc.stdout)
+                tok = out.get("data", {}).get("token")
+                if tok:
+                    _write_token_nofollow(tok_path, tok)
+        elif action == "settle":
+            tok = _read_token_nofollow(tok_path)
+            if tok:
+                subprocess.run(
+                    [siso_disk, "lease", "settle", "--token", tok, "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+            try:
+                os.unlink(tok_path)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

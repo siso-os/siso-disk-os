@@ -54,12 +54,21 @@ def is_pid_alive(pid: int | None, boot_id: str | None, expected_ticks: int | Non
         return False
     if boot_id and boot_id != current_boot_id():
         return False
-    ticks = pid_start_ticks(pid)
-    if ticks is None:
+    if os.path.isdir("/proc"):
+        ticks = pid_start_ticks(pid)
+        if ticks is None:
+            return False
+        if expected_ticks is not None and ticks != expected_ticks:
+            return False
+        return True
+    # macOS / non-Linux POSIX liveness check (P0-1): kill(pid, 0) succeeds or raises EPERM if alive.
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
         return False
-    if expected_ticks is not None and ticks != expected_ticks:
-        return False
-    return True
 
 
 def _workspace_id(dev: int, ino: int, btime_ns: str | None, real_path: str) -> str:
@@ -74,8 +83,13 @@ class LeaseStore:
         self.db_path = db_path or default_lease_db()
         state_dir = os.path.dirname(self.db_path)
         self.ledger_dir = ledger_dir or os.path.join(state_dir, "ledger")
-        os.makedirs(state_dir, exist_ok=True)
-        os.makedirs(self.ledger_dir, exist_ok=True)
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.ledger_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(state_dir, 0o700)
+            os.chmod(self.ledger_dir, 0o700)
+        except OSError:
+            pass
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -288,13 +302,17 @@ class LeaseStore:
         ).fetchall()
         live = 0
         for tok, pid, bid, ticks, ttl_s, hb in rows:
+            ttl_alive = now <= int(hb) + int(ttl_s)
             if pid is not None:
-                if is_pid_alive(int(pid), bid, int(ticks) if ticks is not None else None):
+                pid_ok = is_pid_alive(int(pid), bid, int(ticks) if ticks is not None else None)
+                # On Linux with /proc start-ticks we can verify exact PID identity; on non-Linux without
+                # start-ticks, treat alive if kill(pid, 0) succeeds and within TTL (fail closed while live).
+                if pid_ok and (os.path.isdir("/proc") or ttl_alive):
                     live += 1
                     continue
                 conn.execute("UPDATE leases SET active=0 WHERE token=?", (tok,))
                 continue
-            if now <= int(hb) + int(ttl_s):
+            if ttl_alive:
                 live += 1
             else:
                 conn.execute("UPDATE leases SET active=0 WHERE token=?", (tok,))
@@ -550,6 +568,41 @@ class LeaseStore:
         finally:
             conn.close()
 
+    def list_intents(self, state: str | None = None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if state:
+                rows = conn.execute(
+                    "SELECT op_id, workspace_id, action, tenant, src_path, dst_path, dev, ino, state, "
+                    "expected_gen, payload_json, created_at, updated_at FROM intents WHERE state=? ORDER BY created_at ASC",
+                    (state,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT op_id, workspace_id, action, tenant, src_path, dst_path, dev, ino, state, "
+                    "expected_gen, payload_json, created_at, updated_at FROM intents ORDER BY created_at ASC"
+                ).fetchall()
+            return [
+                {
+                    "op_id": r[0],
+                    "workspace_id": r[1],
+                    "action": r[2],
+                    "tenant": r[3],
+                    "src_path": r[4],
+                    "dst_path": r[5],
+                    "dev": int(r[6]),
+                    "ino": int(r[7]),
+                    "state": r[8],
+                    "expected_gen": int(r[9]),
+                    "payload": json.loads(r[10]),
+                    "created_at": int(r[11]),
+                    "updated_at": int(r[12]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
     def verify_archive_receipt(
         self, receipt_id: str, tenant: str, head_oid: str, path: str
     ) -> bool:
@@ -670,7 +723,11 @@ class LeaseStore:
                 st = os.lstat(dst_path)
                 dst_matches = (st.st_dev == int(dev) and st.st_ino == int(ino))
 
-            if state == "PENDING" and action == "QUARANTINE":
+            if state == "PENDING" and action == "HIBERNATE_L1_5":
+                # P2-8: Crashed/OOM'd hibernation releases HIBERNATING fence cleanly instead of wedging workspace forever.
+                self.update_intent(op_id, "PENDING", "ABORTED_PARTIAL", "ACTIVE")
+                reconciled.append({"op_id": op_id, "resolution": "RELEASED_CRASHED_HIBERNATION"})
+            elif state == "PENDING" and action == "QUARANTINE":
                 if dst_matches and not src_matches:
                     self.update_intent(op_id, "PENDING", "QUARANTINED", "QUARANTINED")
                     rcpt = self.record_receipt(

@@ -5,6 +5,7 @@ import concurrent.futures
 import glob
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -15,7 +16,19 @@ from disk_os.btrfs import detect_engine
 from disk_os.policy import Policy
 from disk_os.traits import FsHealth
 
-SENSITIVE_IGNORED_SUFFIXES = (".sqlite", ".sqlite3", ".db", ".pem", ".key")
+SENSITIVE_IGNORED_SUFFIXES = (
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+    ".duckdb",
+    ".pem",
+    ".key",
+    ".p12",
+    ".jks",
+    ".kdbx",
+    ".tfstate",
+)
+SENSITIVE_IGNORED_NAMES = frozenset({".env", ".envrc", ".dev.vars", ".npmrc", ".netrc"})
 
 
 def default_state_db() -> str:
@@ -78,6 +91,21 @@ def init_db(db_path: str) -> sqlite3.Connection:
             auto_vacuum INTEGER NOT NULL,
             PRIMARY KEY (snapshot_id, path)
         );
+        CREATE TABLE IF NOT EXISTS worktree_cache (
+            path TEXT PRIMARY KEY,
+            root_mtime_ns INTEGER NOT NULL,
+            git_index_mtime_ns INTEGER NOT NULL,
+            git_head_mtime_ns INTEGER NOT NULL,
+            branch TEXT NOT NULL,
+            head_oid TEXT NOT NULL,
+            dirty_count INTEGER NOT NULL,
+            unpushed_count INTEGER NOT NULL,
+            ignored_secret_count INTEGER NOT NULL,
+            hibernatable_bytes INTEGER NOT NULL,
+            level TEXT NOT NULL,
+            blocker TEXT NOT NULL,
+            updated_ts INTEGER NOT NULL
+        );
         """
     )
     cols = {row[1] for row in conn.execute("PRAGMA table_info(regions)")}
@@ -121,25 +149,162 @@ def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
 
 
 def discover_live_proc_paths() -> set[str]:
-    """Read-only scan of /proc/*/cwd and open file descriptors."""
+    """Read-only scan of live process paths (/proc/*/cwd+exe+root+fd on Linux; lsof+ps on macOS)."""
     live: set[str] = set()
-    if not os.path.isdir("/proc"):
-        return live
-    for proc_dir in glob.glob("/proc/[0-9]*"):
-        try:
-            live.add(os.path.realpath(os.readlink(os.path.join(proc_dir, "cwd"))))
-        except OSError:
-            pass
-        fd_dir = os.path.join(proc_dir, "fd")
-        try:
-            for fd in os.listdir(fd_dir):
+    if os.path.isdir("/proc"):
+        for proc_dir in glob.glob("/proc/[0-9]*"):
+            for link_name in ("cwd", "exe", "root"):
                 try:
-                    live.add(os.path.realpath(os.readlink(os.path.join(fd_dir, fd))))
+                    p = os.path.realpath(os.readlink(os.path.join(proc_dir, link_name)))
+                    if p != "/":
+                        live.add(p)
                 except OSError:
                     pass
-        except OSError:
-            pass
+            fd_dir = os.path.join(proc_dir, "fd")
+            try:
+                for fd in os.listdir(fd_dir):
+                    try:
+                        live.add(os.path.realpath(os.readlink(os.path.join(fd_dir, fd))))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        return live
+
+    # macOS / BSD (P0-1): use lsof cwd+txt to see active shells/editors/dev servers sitting inside worktrees.
+    home = os.path.expanduser("~")
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-Fn"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        )
+        for line in out.splitlines():
+            if line.startswith("n/"):
+                p = line[1:].strip()
+                if len(p) > 4 and not p.startswith(("/System/", "/usr/", "/bin/", "/sbin/", "/Library/Frameworks/")):
+                    live.add(p)
+                    if os.path.exists(p):
+                        try:
+                            live.add(os.path.realpath(p))
+                        except OSError:
+                            pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # Supplement with running process command-line arguments.
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "args="], text=True, stderr=subprocess.DEVNULL, timeout=5.0
+        )
+        for m in _ABS_PATH_RE.finditer(out):
+            p = m.group(1).rstrip("\"',;)>")
+            if p.startswith(home + os.sep) or p.startswith("/Users/"):
+                live.add(p)
+                if os.path.exists(p):
+                    try:
+                        live.add(os.path.realpath(p))
+                    except OSError:
+                        pass
+    except (OSError, subprocess.SubprocessError):
+        pass
     return live
+
+
+_ABS_PATH_RE = re.compile(r"(/[A-Za-z0-9._@+/%~-]+)")
+
+
+def discover_service_referenced_paths(home_dir: str | None = None) -> set[str]:
+    """Read-only scan of systemd units/drop-ins (Linux) and LaunchAgents/Daemons (macOS)."""
+    home = os.path.expanduser(home_dir or "~")
+    refs: set[str] = set()
+    candidates: list[str] = []
+    candidates.extend(glob.glob(os.path.join(home, ".config", "systemd", "user", "*.service")))
+    candidates.extend(glob.glob(os.path.join(home, ".config", "systemd", "user", "*.timer")))
+    candidates.extend(glob.glob(os.path.join(home, ".config", "systemd", "user", "*.service.d", "*.conf")))
+    candidates.extend(glob.glob(os.path.join(home, ".local", "share", "systemd", "user", "*.service")))
+    candidates.extend(glob.glob(os.path.join(home, "Library", "LaunchAgents", "*.plist")))
+    if home_dir is None:
+        candidates.extend(glob.glob("/etc/systemd/system/*.service"))
+        candidates.extend(glob.glob("/Library/LaunchDaemons/*.plist"))
+    for unit_path in candidates:
+        try:
+            with open(unit_path, "r", encoding="utf-8", errors="ignore") as fh:
+                raw = fh.read(262144)
+        except OSError:
+            continue
+        expanded = raw.replace("%h", home).replace("$HOME", home)
+        for m in _ABS_PATH_RE.finditer(expanded):
+            p = m.group(1).rstrip("\"',;)>")
+            if len(p) > 4 and not p.startswith(("/usr/", "/bin/", "/sbin/", "/etc/", "/System/", "/Library/Frameworks/")):
+                refs.add(p)
+                if os.path.exists(p):
+                    try:
+                        refs.add(os.path.realpath(p))
+                    except OSError:
+                        pass
+    return refs
+
+
+def _resolve_git_dir(wt_path: str) -> str | None:
+    dot_git = os.path.join(wt_path, ".git")
+    if os.path.isdir(dot_git):
+        return dot_git
+    if os.path.isfile(dot_git):
+        try:
+            with open(dot_git, "r", encoding="utf-8", errors="ignore") as fh:
+                line = fh.readline().strip()
+            if line.startswith("gitdir:"):
+                gd = line.split(":", 1)[1].strip()
+                if not os.path.isabs(gd):
+                    gd = os.path.normpath(os.path.join(wt_path, gd))
+                return gd
+        except OSError:
+            return None
+    return None
+
+
+def _git_mtime_sig(wt_path: str) -> tuple[int, int, int] | None:
+    """Fast stat-only signature (root, git index, HEAD) for incremental worktree cache hits."""
+    try:
+        root_m = os.lstat(wt_path).st_mtime_ns
+    except OSError:
+        return None
+    gd = _resolve_git_dir(wt_path)
+    if not gd:
+        return None
+    try:
+        idx_p = os.path.join(gd, "index")
+        head_p = os.path.join(gd, "HEAD")
+        idx_m = os.lstat(idx_p).st_mtime_ns if os.path.exists(idx_p) else 0
+        head_m = os.lstat(head_p).st_mtime_ns if os.path.exists(head_p) else 0
+        return (root_m, idx_m, head_m)
+    except OSError:
+        return None
+
+
+def _has_allowlisted_build_dir(wt_path: str, allowlist: tuple[str, ...], max_depth: int = 2) -> bool:
+    """Cheap shallow check so we never spawn `git ls-files` on already-hibernated worktrees."""
+    allow = set(allowlist)
+    stack = [(wt_path, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == ".git":
+                        continue
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if name in allow:
+                        return True
+                    if depth < max_depth:
+                        stack.append((entry.path, depth + 1))
+        except OSError:
+            continue
+    return False
 
 
 def _git_ro(repo: str, args: list[str], timeout: float = 5.0) -> tuple[int, str]:
@@ -163,7 +328,7 @@ def _is_sensitive_ignored(relpath: str) -> bool:
     low = base.lower()
     if low.endswith((".example", ".sample", ".template", ".schema")):
         return False
-    if base == ".env" or base.startswith(".env."):
+    if low in SENSITIVE_IGNORED_NAMES or low.startswith(".env.") or low.startswith(".dev.vars."):
         return True
     return any(low.endswith(suf) for suf in SENSITIVE_IGNORED_SUFFIXES)
 
@@ -272,7 +437,11 @@ def _count_sensitive_ignored(wt_path: str, max_depth: int = 4) -> int:
 
 
 def inspect_worktree(
-    wt_path: str, policy: Policy, live_paths: set[str], estimate_hib: bool = True
+    wt_path: str,
+    policy: Policy,
+    live_paths: set[str],
+    estimate_hib: bool = True,
+    service_refs: set[str] | None = None,
 ) -> WorktreeReport | None:
     """Inspect a single git checkout strictly read-only."""
     rc, head = _git_ro(wt_path, ["rev-parse", "--short=12", "HEAD"])
@@ -295,20 +464,29 @@ def inspect_worktree(
 
     real_wt = os.path.realpath(wt_path)
     is_live = any(lp == real_wt or lp.startswith(real_wt + os.sep) for lp in live_paths)
+    is_service_ref = bool(
+        service_refs
+        and any(sp == real_wt or sp.startswith(real_wt + os.sep) for sp in service_refs)
+    )
 
-    tracked: set[str] = set()
     hib_bytes = 0
-    if estimate_hib and not is_live:
+    if estimate_hib and not is_live and not is_service_ref and _has_allowlisted_build_dir(
+        wt_path, policy.hibernation_dirs, max_depth=2
+    ):
         rc_ls, ls_out = _git_ro(wt_path, ["ls-files"])
         if rc_ls == 0:
             tracked = set(ls_out.splitlines())
+            del ls_out
             hib_bytes = estimate_hibernatable_bytes(
                 wt_path, policy.hibernation_dirs, tracked, budget_s=0.35
             )
+            tracked.clear()
 
     base_level, base_reason = policy.classify(wt_path)
     if base_level == "L0" or os.path.basename(wt_path) in ("main", "live", "lander", "read-trunk"):
         level, blocker = ("L0", "protected-primary-branch")
+    elif is_service_ref:
+        level, blocker = ("L4", "referenced-by-installed-service")
     elif is_live:
         level, blocker = ("L4", "active-process-open-fd")
     elif ignored_secrets > 0:
@@ -388,11 +566,22 @@ def run_scan(
     db_path: str | None = None,
     budget_per_region_s: float = 2.0,
     scan_worktrees: bool = True,
+    fast: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
-    """Run a bounded read-only scan and persist a snapshot to index.sqlite."""
+    """Run a bounded read-only scan and persist a snapshot to index.sqlite.
+
+    `fast=True` keeps hourly scans under ~5s / <80 MB RAM by scanning kernel health,
+    SQLite DBs, and top-level regions with a tight budget while carrying forward
+    worktree metadata from the previous snapshot. Full scans use `worktree_cache`
+    keyed by (root, .git/index, HEAD) mtimes so unchanged lanes spawn zero git procs.
+    """
     db_path = db_path or default_state_db()
     health: FsHealth = detect_engine("/").fs_health("/")
     now = int(time.time())
+    if fast:
+        budget_per_region_s = min(budget_per_region_s, 0.45)
+        scan_worktrees = False
 
     # Collect depth-1 regions under configured scan_roots + explicit cache/archive/scratch roots.
     region_targets: list[str] = []
@@ -417,23 +606,128 @@ def run_scan(
         lvl, reason = policy.classify(target)
         regions_data.append((target, sz, cnt, lvl, reason, 1 if trunc else 0))
 
-    wt_reports: list[WorktreeReport] = []
-    if scan_worktrees and policy.worktree_roots:
-        live_paths = discover_live_proc_paths()
-        wts = discover_worktrees(policy.worktree_roots)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for rep in pool.map(lambda w: inspect_worktree(w, policy, live_paths, True), wts):
-                if rep:
-                    wt_reports.append(rep)
-
-    db_reports: list[dict[str, Any]] = []
-    for db_watch in policy.sqlite_watches:
-        info = inspect_sqlite_db(db_watch)
-        if info:
-            db_reports.append(info)
-
     conn = init_db(db_path)
+    wt_reports: list[WorktreeReport] = []
+    cache_hits = 0
+    cache_misses = 0
+    cache_updates: list[tuple[Any, ...]] = []
     try:
+        if scan_worktrees and policy.worktree_roots:
+            live_paths = discover_live_proc_paths()
+            service_refs = discover_service_referenced_paths()
+            wts = discover_worktrees(policy.worktree_roots)
+            cached_map: dict[str, tuple[Any, ...]] = {}
+            if use_cache:
+                for row in conn.execute(
+                    "SELECT path, root_mtime_ns, git_index_mtime_ns, git_head_mtime_ns, "
+                    "branch, head_oid, dirty_count, unpushed_count, ignored_secret_count, "
+                    "hibernatable_bytes, level, blocker FROM worktree_cache"
+                ):
+                    cached_map[row[0]] = row
+
+            to_inspect: list[tuple[str, tuple[int, int, int] | None]] = []
+            for wt in wts:
+                real_wt = os.path.realpath(wt)
+                is_live = any(lp == real_wt or lp.startswith(real_wt + os.sep) for lp in live_paths)
+                is_svc = any(sp == real_wt or sp.startswith(real_wt + os.sep) for sp in service_refs)
+                sig = _git_mtime_sig(wt)
+                hit = cached_map.get(wt)
+                if (
+                    use_cache
+                    and hit is not None
+                    and sig is not None
+                    and not is_live
+                    and not is_svc
+                    and (hit[1], hit[2], hit[3]) == sig
+                ):
+                    cache_hits += 1
+                    wt_reports.append(
+                        WorktreeReport(
+                            path=wt,
+                            branch=hit[4],
+                            head_oid=hit[5],
+                            dirty_count=int(hit[6]),
+                            unpushed_count=int(hit[7]),
+                            ignored_secret_count=int(hit[8]),
+                            live_proc=False,
+                            hibernatable_bytes=int(hit[9]),
+                            level=hit[10],
+                            blocker=hit[11],
+                        )
+                    )
+                else:
+                    cache_misses += 1
+                    to_inspect.append((wt, sig))
+
+            if to_inspect:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(
+                        pool.map(
+                            lambda item: (
+                                item[0],
+                                item[1],
+                                inspect_worktree(item[0], policy, live_paths, True, service_refs),
+                            ),
+                            to_inspect,
+                        )
+                    )
+                for wt, sig, rep in results:
+                    if rep:
+                        wt_reports.append(rep)
+                        # P2-2: Only cache non-L2 (blocked/protected) rows so stale cache can never falsely mark L4 as L2!
+                        if (
+                            sig is not None
+                            and rep.level != "L2"
+                            and not rep.live_proc
+                            and rep.blocker != "referenced-by-installed-service"
+                        ):
+                            cache_updates.append(
+                                (
+                                    wt,
+                                    sig[0],
+                                    sig[1],
+                                    sig[2],
+                                    rep.branch,
+                                    rep.head_oid,
+                                    rep.dirty_count,
+                                    rep.unpushed_count,
+                                    rep.ignored_secret_count,
+                                    rep.hibernatable_bytes,
+                                    rep.level,
+                                    rep.blocker,
+                                    now,
+                                )
+                            )
+        elif fast:
+            prev_id = query_latest_snapshot_id(conn)
+            if prev_id is not None:
+                for r in conn.execute(
+                    "SELECT path, branch, head_oid, dirty_count, unpushed_count, "
+                    "ignored_secret_count, live_proc, hibernatable_bytes, level, blocker "
+                    "FROM worktrees WHERE snapshot_id=?",
+                    (prev_id,),
+                ):
+                    wt_reports.append(
+                        WorktreeReport(
+                            path=r[0],
+                            branch=r[1],
+                            head_oid=r[2],
+                            dirty_count=int(r[3]),
+                            unpushed_count=int(r[4]),
+                            ignored_secret_count=int(r[5]),
+                            live_proc=bool(r[6]),
+                            hibernatable_bytes=int(r[7]),
+                            level=r[8],
+                            blocker=r[9],
+                        )
+                    )
+
+        db_reports: list[dict[str, Any]] = []
+        for db_watch in policy.sqlite_watches:
+            info = inspect_sqlite_db(db_watch)
+            if info:
+                db_reports.append(info)
+
         with conn:
             cur = conn.execute(
                 """
@@ -480,6 +774,11 @@ def run_scan(
                     for w in wt_reports
                 ],
             )
+            if cache_updates:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO worktree_cache VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    cache_updates,
+                )
             conn.executemany(
                 "INSERT INTO watched_dbs VALUES (?, ?, ?, ?, ?, ?)",
                 [
@@ -500,10 +799,13 @@ def run_scan(
     return {
         "snapshot_id": snap_id,
         "ts": now,
+        "mode": "fast" if fast else "full",
         "db_path": db_path,
         "health": health.to_dict(),
         "regions_indexed": len(regions_data),
         "worktrees_indexed": len(wt_reports),
+        "worktree_cache_hits": cache_hits,
+        "worktree_cache_misses": cache_misses,
         "sqlite_dbs_indexed": len(db_reports),
     }
 
