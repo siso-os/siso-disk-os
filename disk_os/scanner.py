@@ -539,10 +539,11 @@ def inspect_sqlite_db(path: str) -> dict[str, Any] | None:
     wal_bytes = os.lstat(wal_path).st_size if os.path.isfile(wal_path) else 0
     freelist_bytes = 0
     auto_vacuum = -1
-    uri = f"file:{path}?mode=ro&immutable=1"
+    uri = f"file:{path}?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
         try:
+            conn.execute("PRAGMA query_only=ON")
             ps = conn.execute("PRAGMA page_size").fetchone()[0]
             fl = conn.execute("PRAGMA freelist_count").fetchone()[0]
             av = conn.execute("PRAGMA auto_vacuum").fetchone()[0]

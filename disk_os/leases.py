@@ -12,7 +12,7 @@ from typing import Any
 
 from disk_os.fs_ops import statx_info
 
-FENCED_STATES = ("QUARANTINING", "QUARANTINED", "UNDOING", "PURGING", "HIBERNATING", "HOLD_AMBIGUOUS")
+FENCED_STATES = ("QUARANTINING", "QUARANTINED", "UNDOING", "PURGING", "HIBERNATING", "COMPACTING", "HOLD_AMBIGUOUS")
 
 
 class LeaseError(RuntimeError):
@@ -705,15 +705,19 @@ class LeaseStore:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT op_id, action, tenant, src_path, dst_path, dev, ino, state, updated_at "
+                "SELECT op_id, action, tenant, src_path, dst_path, dev, ino, state, updated_at, payload_json "
                 "FROM intents WHERE state IN ('PENDING', 'UNDOING', 'PURGING')"
             ).fetchall()
         finally:
             conn.close()
 
-        for op_id, action, tenant, src_path, dst_path, dev, ino, state, updated_at in rows:
+        for op_id, action, tenant, src_path, dst_path, dev, ino, state, updated_at, payload_json in rows:
             if now - int(updated_at) < min_age_s:
                 continue
+            try:
+                payload = json.loads(payload_json or "{}")
+            except json.JSONDecodeError:
+                payload = {}
             src_matches = False
             dst_matches = False
             if os.path.exists(src_path):
@@ -727,6 +731,33 @@ class LeaseStore:
                 # P2-8: Crashed/OOM'd hibernation releases HIBERNATING fence cleanly instead of wedging workspace forever.
                 self.update_intent(op_id, "PENDING", "ABORTED_PARTIAL", "ACTIVE")
                 reconciled.append({"op_id": op_id, "resolution": "RELEASED_CRASHED_HIBERNATION"})
+            elif state == "PENDING" and action == "COMPACT_SQLITE":
+                bak_path = payload.get("backup")
+                if src_matches:
+                    # Original inode still live: restore any sidecars moved aside before crash, remove staging file.
+                    if bak_path:
+                        for suffix in ("-wal", "-shm"):
+                            moved = bak_path + suffix
+                            orig = src_path + suffix
+                            if os.path.exists(moved) and not os.path.exists(orig):
+                                try:
+                                    os.replace(moved, orig)
+                                except OSError:
+                                    pass
+                    if dst_path and os.path.exists(dst_path) and os.path.basename(os.path.dirname(dst_path)) == ".siso-compact":
+                        try:
+                            os.unlink(dst_path)
+                        except OSError:
+                            pass
+                    self.update_intent(op_id, "PENDING", "ROLLED_BACK", "ACTIVE")
+                    reconciled.append({"op_id": op_id, "resolution": "ROLLED_BACK_COMPACT_SQLITE"})
+                elif os.path.exists(src_path):
+                    # New compacted inode already swapped in atomically at src_path!
+                    self.update_intent(op_id, "PENDING", "DONE", "ACTIVE")
+                    reconciled.append({"op_id": op_id, "resolution": "FINALIZED_COMPACT_SQLITE"})
+                else:
+                    self.update_intent(op_id, "PENDING", "HOLD_AMBIGUOUS", "HOLD_AMBIGUOUS")
+                    reconciled.append({"op_id": op_id, "resolution": "HOLD_AMBIGUOUS"})
             elif state == "PENDING" and action == "QUARANTINE":
                 if dst_matches and not src_matches:
                     self.update_intent(op_id, "PENDING", "QUARANTINED", "QUARANTINED")

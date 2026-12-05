@@ -11,7 +11,9 @@ from disk_os.archive import ArchiveError, archive_git_ref
 from disk_os.autopilot import optimize_audit, run_autopilot
 from disk_os.btrfs import detect_engine
 from disk_os.fleet import install_agent
+from disk_os.fleet_plane import build_heartbeat, collect_fleet, render_fleet_html
 from disk_os.fs_ops import FsOpError, run_lock
+from disk_os.kernels import clone_deps, compact_sqlite
 from disk_os.leases import LeaseError, LeaseStore, default_lease_db
 from disk_os.mutator import (
     SafetyRefusal,
@@ -21,6 +23,7 @@ from disk_os.mutator import (
     undo_quarantine,
 )
 from disk_os.policy import Policy
+from disk_os.pressure import collect_pressure
 from disk_os.scanner import (
     default_state_db,
     dump_json_envelope,
@@ -482,6 +485,61 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             f"bin={data.get('bin_path')} units={len(data.get('units', data.get('planned_files', [])))} "
             f"activated={data.get('activated', [])}"
         )
+    elif cmd == "clone-deps":
+        mode = "dry-run" if data.get("dry_run") else "cloned"
+        drop = format_bytes(data.get("free_drop_bytes", 0))
+        print(
+            f"CLONE-DEPS ({mode}, {data.get('engine')}) [{elapsed_ms}ms]: "
+            f"{data.get('src')} -> {data.get('dst')} | logical={format_bytes(data.get('logical_bytes', 0))} "
+            f"free_drop={drop} lock={data.get('lock_check')}"
+        )
+    elif cmd == "compact-sqlite":
+        if data.get("mode") == "check":
+            print(
+                f"COMPACT-SQLITE CHECK ({data.get('engine')}) [{elapsed_ms}ms]: {data.get('path')} "
+                f"| size={format_bytes(data.get('main_bytes', 0))} wal={format_bytes(data.get('wal_bytes', 0))} "
+                f"freelist={format_bytes(data.get('freelist_bytes', 0))} safe={data.get('safe_to_apply')}"
+            )
+        else:
+            print(
+                f"COMPACT-SQLITE APPLY [{elapsed_ms}ms]: {data.get('path')} "
+                f"| {format_bytes(data.get('bytes_before', 0))} -> {format_bytes(data.get('bytes_after', 0))} "
+                f"(logical_reclaimed {format_bytes(data.get('logical_reclaimed_bytes', 0))}, "
+                f"actual_df_delta {data.get('actual_df_delta_bytes', 0):+d} B, backup={data.get('backup_path')})"
+            )
+    elif cmd == "pressure":
+        d = data.get("disk", {})
+        m = data.get("memory", {})
+        v = data.get("vm", {})
+        print(
+            f"PRESSURE ({data.get('os')}/{data.get('engine')}) [{elapsed_ms}ms]: "
+            f"free={format_bytes(d.get('free_bytes', 0))} | structural={format_bytes(d.get('free_structural_bytes', 0))} "
+            f"| swap_on_disk={format_bytes(m.get('swap_on_disk_bytes', 0))} | vm_alloc={format_bytes(v.get('total_allocated_bytes', 0))}"
+        )
+        for act in data.get("actions", []):
+            print(f"  [{act['severity']:8s}] {act['summary']}")
+            print(f"             Cmd: {act['command']}")
+    elif cmd == "heartbeat":
+        print(
+            f"HEARTBEAT ({data.get('node')}, {data.get('role')}, {data.get('os')}/{data.get('fs')}) [{elapsed_ms}ms]: "
+            f"free={data['disk']['free_gb']:.1f}G struct={data['disk']['free_struct_gb']:.1f}G "
+            f"floor={data['disk']['floor_gb']:.0f}G burn7d={data['burn']['gbpd_7d']:.2f}G/d ttf={data['burn']['days_to_floor']:.1f}d"
+        )
+    elif cmd == "fleet":
+        if "html" in data:
+            print(data["html"])
+        else:
+            print(f"FLEET ({data.get('online_count', 0)}/{data.get('node_count', 0)} online) [{elapsed_ms}ms]:")
+            for n in data.get("nodes", []):
+                hb = n.get("heartbeat")
+                if not hb:
+                    print(f"  {n.get('node','?'):12s}  OFFLINE ({n.get('status')})")
+                else:
+                    print(
+                        f"  {hb['node']:12s}  {hb['role']:17s}  free={hb['disk']['free_gb']:5.1f}G "
+                        f"(struct={hb['disk']['free_struct_gb']:5.1f}G, floor={hb['disk']['floor_gb']:.0f}G)  "
+                        f"burn={hb['burn']['gbpd_7d']:4.2f}G/d  ttf={hb['burn']['days_to_floor']:5.1f}d  p1={hb['ap']['p1']}"
+                    )
     else:
         print(f"{cmd.upper()} [{elapsed_ms}ms]: {data}")
     for hint in hints:
@@ -611,11 +669,38 @@ def build_parser() -> argparse.ArgumentParser:
     td.add_argument("--proof", default="")
 
     p_inst = sub.add_parser("install-agent", parents=[common], help="Rebuildable 1-command installer for Linux systemd / macOS LaunchAgents")
-    p_inst.add_argument("--profile", required=True, help="linux-workstation|laptop | mac-server|mini | mac-client|client")
+    p_inst.add_argument("--profile", required=True, help="linux-workstation|laptop | mac-server|mini | mac-client|client | linux-vps|vps")
     p_inst.add_argument("--home", default=None)
     p_inst.add_argument("--no-enable", action="store_true", help="Write unit files without starting timers/LaunchAgents")
+    p_inst.add_argument("--stage-only", action="store_true", help="Stage units into ~/.local/state/siso-disk/staged-units without activating")
     p_inst.add_argument("--force-policy", action="store_true", help="Overwrite existing policy.json")
     p_inst.add_argument("--dry-run", action="store_true")
+
+    p_clone = sub.add_parser("clone-deps", parents=[common], help="Zero-copy CoW dependency clone (Btrfs --reflink=always / APFS clonefile)")
+    p_clone.add_argument("src", help="Source worktree/project root containing installed dependencies")
+    p_clone.add_argument("dst", help="Destination worktree/project root")
+    p_clone.add_argument("--target", default="node_modules", help="Dependency dir to clone (node_modules | target)")
+    p_clone.add_argument("--force-stale", action="store_true", help="Allow clone on lockfile mismatch and write .siso-clone-stale")
+    p_clone.add_argument("--dry-run", action="store_true")
+
+    p_comp = sub.add_parser("compact-sqlite", parents=[common], help="Fail-closed local-only SQLite VACUUM INTO compaction")
+    p_comp.add_argument("path", help="Path to local SQLite database")
+    p_comp.add_argument("--apply", action="store_true", help="Apply compaction (default is read-only --check)")
+    p_comp.add_argument("--tenant", default="local")
+
+    p_pres = sub.add_parser("pressure", parents=[common], help="RAM, swap, PSI, Lima/Colima VM sparse disk & Docker pressure probe (<1.8s)")
+    p_pres.add_argument("--deep", action="store_true", help="Include Docker system df")
+
+    p_hb = sub.add_parser("heartbeat", parents=[common], help="Emit strictly sanitized <=1 KB node heartbeat + burn-rate metrics")
+    p_hb.add_argument("--node", default="n0", help="Opaque node ID (<=16 chars, [a-z0-9_-], never hostname/tenant)")
+    p_hb.add_argument("--role", default=None, help="linux-workstation | mac-server | mac-client | linux-vps")
+    p_hb.add_argument("--floor", type=float, default=23.0, help="Free disk floor in GiB (default 23.0)")
+    p_hb.add_argument("--no-record", action="store_true", help="Do not append sample to history.jsonl")
+
+    p_fl = sub.add_parser("fleet", parents=[common], help="Collect multi-machine fleet telemetry and optional T3-native HTML dashboard")
+    p_fl.add_argument("--config", default=None, help="Path to fleet.json node roster")
+    p_fl.add_argument("--html", action="store_true", help="Emit T3 Code html_render-compliant dashboard HTML")
+    p_fl.add_argument("--out", default=None, help="Write HTML or JSON output to file path")
     return parser
 
 
@@ -731,9 +816,48 @@ def main(argv: list[str] | None = None) -> int:
                 args.profile,
                 home_dir=args.home,
                 enable_schedulers=not args.no_enable,
+                stage_only=args.stage_only,
                 overwrite_policy=args.force_policy,
                 dry_run=args.dry_run,
             )
+        elif args.command == "clone-deps":
+            data = clone_deps(
+                args.src,
+                args.dst,
+                target=args.target,
+                force_stale=args.force_stale,
+                dry_run=args.dry_run,
+            )
+        elif args.command == "compact-sqlite":
+            store = LeaseStore(state_db) if args.apply else None
+            data = compact_sqlite(args.path, policy=policy, store=store, apply=args.apply, tenant=args.tenant)
+        elif args.command == "pressure":
+            data = collect_pressure(deep=args.deep)
+        elif args.command == "heartbeat":
+            store = LeaseStore(state_db)
+            data = build_heartbeat(
+                policy,
+                store=store,
+                node_id=args.node,
+                role=args.role,
+                floor_gb=args.floor,
+                record_history=not args.no_record,
+                index_db_path=db_path,
+            )
+        elif args.command == "fleet":
+            store = LeaseStore(state_db)
+            fl = collect_fleet(policy, store=store, fleet_config_path=args.config)
+            if args.html:
+                rendered = render_fleet_html(fl)
+                if args.out:
+                    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+                    with open(args.out, "w", encoding="utf-8") as fh:
+                        fh.write(rendered)
+                    data = {"written": os.path.abspath(args.out), "online_count": fl["online_count"], "node_count": fl["node_count"]}
+                else:
+                    data = {"html": rendered, "online_count": fl["online_count"], "node_count": fl["node_count"]}
+            else:
+                data = fl
         else:
             return 2
     except (SafetyRefusal, LeaseError, ArchiveError, FsOpError, KeyError, ValueError) as exc:
