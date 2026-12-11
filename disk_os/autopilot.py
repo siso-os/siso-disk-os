@@ -1,4 +1,4 @@
-"""Fail-closed autonomous cleanup engine (L1 cache, L1.5 hibernate, expired L2 purge) & kernel optimizer."""
+"""Fail-closed autonomous cleanup engine (L1 cache + agent-session scratch, L1.5 hibernate, expired L2 purge) & kernel optimizer."""
 from __future__ import annotations
 
 import os
@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from disk_os.btrfs import detect_engine
+from disk_os.ephemeral import prune_ephemeral_sessions
 from disk_os.fs_ops import FsOpError, run_lock, safe_rmdir_beneath
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.mutator import SafetyRefusal, hibernate_worktree, purge_quarantine
@@ -579,6 +580,7 @@ def run_autopilot(
         reconciled = store.reconcile_crashed_intents(min_age_s=900) if apply else []
 
         l1_res = prune_l1_caches(policy, store, min_age_hours=cache_age_hours, dry_run=dry_run)
+        eph_res = prune_ephemeral_sessions(policy, store, min_idle_hours=min_idle_hours, dry_run=dry_run)
 
         cutoff_ns = int((time.time() - min_idle_hours * 3600.0) * 1e9)
         wts = discover_worktrees(policy.worktree_roots)
@@ -674,7 +676,7 @@ def run_autopilot(
             audit_error = str(exc)
 
         health_after = detect_engine("/").fs_health("/")
-        total_reclaimed = l1_res["reclaimed_bytes"] + hib_bytes_total
+        total_reclaimed = l1_res["reclaimed_bytes"] + eph_res["reclaimed_bytes"] + hib_bytes_total
         summary = {
             "ts": int(time.time()),
             "machine": host,
@@ -685,6 +687,9 @@ def run_autopilot(
             "reconciled_count": len(reconciled),
             "l1_pruned_count": l1_res["pruned_count"],
             "l1_reclaimed_bytes": l1_res["reclaimed_bytes"],
+            "l1_sessions_reaped_count": eph_res["pruned_count"],
+            "l1_sessions_reclaimed_bytes": eph_res["reclaimed_bytes"],
+            "l1_sessions_held_count": eph_res["held_count"],
             "l1_5_hibernated_count": len(hibernated),
             "l1_5_reclaimed_bytes": hib_bytes_total,
             "l2_purged_count": len(purged_ops),
@@ -699,6 +704,7 @@ def run_autopilot(
         return {
             "summary": summary,
             "l1": l1_res,
+            "l1_sessions": eph_res,
             "l1_5_hibernated": hibernated,
             "l1_5_skipped": hib_skipped[:40],
             "l2_purged": purged_ops,

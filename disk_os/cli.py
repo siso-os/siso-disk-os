@@ -447,6 +447,8 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             f"AUTOPILOT ({s['mode']}, {s['machine']}) [{elapsed_ms}ms]: "
             f"reclaimed={format_bytes(s['total_reclaimed_bytes'])} "
             f"(L1={s['l1_pruned_count']} items/{format_bytes(s['l1_reclaimed_bytes'])}, "
+            f"sessions={s['l1_sessions_reaped_count']} reaped/{format_bytes(s['l1_sessions_reclaimed_bytes'])} "
+            f"{s['l1_sessions_held_count']} held, "
             f"L1.5={s['l1_5_hibernated_count']} lanes/{format_bytes(s['l1_5_reclaimed_bytes'])}, "
             f"L2-purged={s['l2_purged_count']})"
         )

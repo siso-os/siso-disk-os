@@ -16,8 +16,12 @@ Managed via `siso-disk task list|add|done` (machine-local) and tracked here for 
 | **P2** | `VLT-01` | Cold Storage | Scheduled weekly pure-tenant offload for `>14d` cold archives (`>500 MiB`, no `VAULT-RECEIPT.md`) | Verified `restic check` + restore diff + receipt committed before local blob swap |
 | **P2** | `CI-01` | CI Workers | Bound CI worker clone caches (`siso-ci-work`, `actions-runner/_work`) via post-job workspace hibernation | CI clones stay `<6 GiB` steady-state without breaking build cache warmth |
 | **P2** | `OBS-01` | Telemetry | Fleet rollup summary (`autopilot-runs.jsonl` + `issues.jsonl` across machines) | Single JSON report showing 30-day free-space trend, reclaimed GiB, and open alerts per host |
+| **P1** | `OBS-02` | Telemetry | `top`/autopilot report represented/exclusive bytes (btdu-style sampling) beside apparent (`iss_0025`) | Reclaim estimates within 20% of the df delta on a reflink-heavy host |
+| **P1** | `KRN-04` | Local SQLite DBs | Audit `<UNREACHABLE>` extents on CoW DBs and run online `btrfs filesystem defragment` (`iss_0026`) | A watched DB's dead extents stay < 10% of its size |
+| **P2** | `CTR-01` | Containers | L1 `docker builder prune --filter until=72h`; report stale images/containers (`iss_0027`) | Build cache with zero users never exceeds 2 GiB for > 3 days |
 
 ## Recently Completed
+- **`EPH-01` (Done, v2.5.0):** L1 agent-session scratch reaper (`ephemeral_roots`, INV-15, `tests/test_v25_ephemeral_sessions.py`).
 - **`FLT-02` (Done, v2.4.0):** Fleet page says `STALE`/`NO SCAN`, `BURN: LEARNING`, `OLD vX` and `NOT ENROLLED` instead of guessing green (`tests/test_v24_fleet_states.py`).
 - **`iss_0017` (Done, v2.3.1):** Heartbeat reads the scanner's real schema; unknown is `null`, never 0.
 - **`V22-01` (Done):** Eliminated `2.5 GiB` hourly scan RAM spike via `--fast` mode, SQLite `worktree_cache` mtime caching, shallow build-dir precheck, and systemd `MemoryMax`/`CPUQuota`.
