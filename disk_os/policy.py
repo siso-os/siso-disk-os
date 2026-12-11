@@ -49,6 +49,8 @@ class Policy:
     archive_roots: tuple[str, ...] = field(default_factory=tuple)
     sqlite_watches: tuple[str, ...] = field(default_factory=tuple)
     package_stores: tuple[str, ...] = field(default_factory=tuple)
+    # Globs matching dirs whose children are single agent sessions (see disk_os/ephemeral.py).
+    ephemeral_roots: tuple[str, ...] = field(default_factory=tuple)
     hibernation_dirs: tuple[str, ...] = DEFAULT_HIBERNATION_DIRS
     policy_source: str = "builtin-default"
 
@@ -88,6 +90,12 @@ class Policy:
                 return fallback
             return tuple(_expand(str(p)) for p in vals if isinstance(p, str) and p.strip())
 
+        eph = raw.get("ephemeral_roots")
+        ephemeral = (
+            tuple(os.path.expanduser(str(g)) for g in eph if isinstance(g, str) and g.strip())
+            if isinstance(eph, list)
+            else ()
+        )
         sacred = tuple(dict.fromkeys(default_sacred + _paths("sacred_paths")))
         hib = raw.get("hibernation_dirs")
         hib_dirs = (
@@ -104,6 +112,7 @@ class Policy:
             archive_roots=_paths("archive_roots"),
             sqlite_watches=_paths("sqlite_watches"),
             package_stores=_paths("package_stores"),
+            ephemeral_roots=ephemeral,
             hibernation_dirs=hib_dirs,
             policy_source=chosen,
         )

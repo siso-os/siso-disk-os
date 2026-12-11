@@ -18,7 +18,7 @@ from disk_os.policy import Policy
 from disk_os.pressure import collect_pressure
 from disk_os.tracker import _read_jsonl, default_runs_log_path, list_issues
 
-VERSION = "2.4.2"
+VERSION = "2.5.0"
 STALE_SCAN_S = 3 * 3600  # hourly scan timer missed 3 runs
 LEARN_MIN_SAMPLES = 6  # Theil-Sen is robust on few points, but not on one or two
 LEARN_MIN_SPAN_S = 12 * 3600

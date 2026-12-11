@@ -1,4 +1,10 @@
+<p align="center">
+  <a href="https://disk-os.sisolabs.space/"><img src="./assets/banner.webp" width="820" alt="SISO Disk OS: stops parallel coding agents from filling and wrecking your disk."></a>
+</p>
+
 # SISO Disk OS (`siso-disk`)
+
+**Stops parallel coding agents from filling and wrecking your disk.** See what is filling it in milliseconds, free space without touching your work, and undo a cleanup for 24 hours.
 
 ![SISO Disk OS Live Terminal Demo](./assets/hero.svg)
 
