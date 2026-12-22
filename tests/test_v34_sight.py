@@ -13,12 +13,13 @@ import time
 import unittest
 from unittest import mock
 
-from disk_os import cli, scanner, sight
+from disk_os import autopilot, cli, scanner, sight
 from disk_os.policy import Policy
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
 MAC = unittest.skipUnless(sys.platform == "darwin", "macOS call")
+LINUX = unittest.skipUnless(sys.platform == "linux", "a real Linux disk")
 
 
 def write(path: str, size: int) -> str:
@@ -200,9 +201,69 @@ class Survey(Folder):
         out, _ = self.survey({self.top: [0, 0, 0, 0]}, [f"{self.top}{home}/Downloads", f"{self.top}/private/var/db/x"])
         self.assertEqual([row[1] for row in out["rows"] if row[0] == "unread"], [f"{home}/Downloads"])
 
-    def test_other_systems_keep_their_own_way(self) -> None:
-        with mock.patch.object(sight.sys, "platform", "linux"):
+    def test_a_system_it_does_not_know_gives_nothing(self) -> None:
+        with mock.patch.object(sight.sys, "platform", "freebsd"):
             self.assertIsNone(sight.survey())
+
+
+class PlainWalk(Folder):
+    """The walk that Linux takes. It works on every system, so its sizes are tested on every system."""
+
+    def test_it_measures_what_the_macs_own_call_measures(self) -> None:
+        one = write(f"{self.top}/a/b/c/d/file", 2 * MIB)
+        os.link(one, f"{self.top}/a/link")
+        write(f"{self.top}/a/file", MIB)
+        os.symlink("/", f"{self.top}/a/everything")
+        os.utime(f"{self.top}/a/file", (4000, 3000))
+        os.utime(one, (2000, 1000))
+        sizes, unread = sight.walk_plainly(self.top, depth=2)
+        self.assertEqual(sum(row[0] for row in sizes.values()), 3 * MIB)
+        self.assertEqual((sorted(path[len(self.top):] for path in sizes), unread), (["", "/a", "/a/b"], []))
+        named, _ = sight.walk_plainly(self.top, named=[f"{self.top}/a/b/c/d"], depth=2)
+        self.assertEqual(named[f"{self.top}/a/b/c/d"][1:], [1, 1000, 2000])
+        if sys.platform == "darwin":
+            self.assertEqual(sight.whole(sizes)[self.top][0], sight.whole(sight.walk(self.top)[0])[self.top][0])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_what_it_may_not_read_is_named_and_what_went_away_hides_nothing(self) -> None:
+        write(f"{self.top}/a/file", MIB)
+        os.mkdir(f"{self.top}/locked", 0)
+        self.addCleanup(os.chmod, f"{self.top}/locked", 0o700)
+        real = os.scandir
+
+        class Gone:
+            path, name = f"{self.top}/a/gone", "gone"
+            is_dir = staticmethod(lambda **_: False)
+            stat = mock.Mock(side_effect=FileNotFoundError)
+
+        @contextlib.contextmanager
+        def names(path: str):
+            with real(path) as found:
+                yield [Gone, *found]
+
+        with mock.patch.object(sight.os, "scandir", names):
+            sizes, unread = sight.walk_plainly(self.top)
+        self.assertEqual((sizes[f"{self.top}/a"][:2], unread), ([MIB, 1], [f"{self.top}/locked"]))
+
+    def test_it_ends_when_space_falls_or_it_needs_too_much_memory(self) -> None:
+        write(f"{self.top}/a/file", 1)
+        left = [35 * GIB, 35 * GIB, 29 * GIB]
+        with mock.patch.object(sight, "LOOK_EVERY_S", 0.0), mock.patch.object(sight, "_free", side_effect=lambda _: left.pop(0)), \
+                self.assertRaisesRegex(sight.SpaceFell, "30 GiB"):
+            sight.walk_plainly(self.top, lines=[30 * GIB])
+        with mock.patch.object(sight, "_memory", side_effect=[0, sight.MEMORY + 1]), self.assertRaisesRegex(OSError, "256 MiB of memory"):
+            sight.walk_plainly(self.top)
+
+    def test_the_rows_add_up_to_the_disk(self) -> None:
+        write(f"{self.top}/a/file", MIB)
+        with mock.patch.object(sight.sys, "platform", "linux"), mock.patch.dict(os.environ, HOME=self.top), \
+                mock.patch.object(sight, "LEAST", 1):
+            out = sight.survey()
+        disk = os.statvfs(self.top)
+        held = sum(row[2] for row in out["rows"] if row[0] != "free")
+        self.assertAlmostEqual(held, (disk.f_blocks - disk.f_bfree) * disk.f_frsize, delta=GIB)  # others write meanwhile
+        self.assertEqual([row[0] for row in out["rows"][-2:]], ["unseen", "free"])
+        self.assertEqual(out["whole"][self.top][:2], [MIB, 1])
 
 
 class Snapshots(Folder):
@@ -279,6 +340,18 @@ class Snapshots(Folder):
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE snapshots SET ts = ts - 3601")
         self.assertTrue(self.refresh(return_value=good)["taken"])
+
+    def test_a_quick_scan_is_no_snapshot_of_the_whole_disk(self) -> None:
+        scanner.run_scan(self.policy, db_path=self.db, fast=True)
+        good = {"rows": [("free", "", 1, 0, 0, 0)], "whole": {}, "seconds": 2.0}
+        self.assertTrue(self.refresh(return_value=good)["taken"])
+
+    @LINUX
+    def test_on_linux_the_alarm_can_name_who_holds_the_disk(self) -> None:
+        write(f"{self.top}/caches/huge/file", 80 * MIB)
+        with mock.patch.dict(os.environ, HOME=self.top):
+            self.assertTrue(scanner.refresh_snapshot(self.policy, self.db, self.issues)["taken"])
+            self.assertIn("~/caches/huge", autopilot.holders_in_words(self.db, self.policy, None))
 
     def test_three_hours_without_one_opens_an_issue_and_the_next_closes_it(self) -> None:
         def issues() -> list[str]:

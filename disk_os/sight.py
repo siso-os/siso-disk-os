@@ -1,10 +1,12 @@
-"""Where every byte of a Mac's disk is: the data volume in one pass, the volumes beside it, and what no scan can see.
+"""Where every byte of a disk is. On a Mac: the data volume in one pass, the volumes beside it, and what no scan can see.
 
 A walk with a time limit for each folder left most of a full disk unmeasured, and a size cut short cannot be compared
 with the next one. This walk has no such limit. `getattrlistbulk` returns the names, sizes and clone numbers of a
 whole folder in one call, so millions of files take about a minute of processor time. Each byte is counted once: a
 clone or a second hard link adds nothing. The rows of one survey, with free space, add up to the whole container, so
 two surveys account for every change in free space, and name the part they cannot explain.
+
+On Linux it walks the home folder, where nearly all growth is, and the rest of the used space is one sum.
 
 Read-only. No file is opened, and a file that lives only in the cloud is never fetched.
 """
@@ -17,15 +19,17 @@ import os
 import plistlib
 import resource
 import signal
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 DATA = "/System/Volumes/Data"
 DEPTH = 7  # folders this far below the volume's top get their own size
+HOME_DEPTH = 5  # the same, from the home folder
 LEAST = 64 * 1024 * 1024  # a smaller folder is added to the one above it
 STUCK_S, STUCK_AGAIN_S = 5.0, 1.0
 MEMORY = 256 * 1024 * 1024  # a walk of millions of files needs a third of this
@@ -108,6 +112,27 @@ def _free(path: str) -> int:
     return disk.f_bavail * disk.f_frsize
 
 
+def _memory() -> int:
+    """The most memory this process has held, in bytes. Linux answers in KiB."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+
+def _watch(top: str, lines: Iterable[int]) -> Callable[[], None]:
+    """A check for each step of a walk. Now and then it looks at free space: under one of `lines` that held at the start
+    the walk ends with `SpaceFell`."""
+    at_start, look_at = _free(top), 0.0
+    line = max((line for line in lines if line <= at_start), default=0)
+
+    def check() -> None:
+        nonlocal look_at
+        if line and time.monotonic() >= look_at:
+            look_at = time.monotonic() + LOOK_EVERY_S
+            if _free(top) < line:
+                raise SpaceFell(errno.ENOSPC, f"free space fell under {line / 1024**3:.0f} GiB during the walk", top)
+
+    return check
+
+
 def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: int = DEPTH, lines: Iterable[int] = ()
          ) -> tuple[dict[str, list[int]], list[str]]:
     """Bytes, files, last write and last read of each folder down to `depth`, without the folders in it that have
@@ -115,7 +140,7 @@ def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: i
 
     Folders in `named` get an entry at any depth. The second value lists folders that could not be opened. A disk
     that needs more than `MEMORY` ends the walk with an error, so a survey never fills the machine it looks after.
-    `lines` are amounts of free space: falling under one that held at the start ends the walk with `SpaceFell`.
+    `lines` are for `_watch`.
     """
     lib = ctypes.CDLL(None, use_errno=True)
     lib.setiopolicy_np(3, 0, 1)  # never fetch a folder from the cloud
@@ -131,15 +156,11 @@ def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: i
     unread: list[str] = []
     opening: list[str | None] = [None]
     stack = [(top, top, 0)]
-    most = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss + MEMORY
-    at_start, look_at = _free(top), 0.0
-    line = max((line for line in lines if line <= at_start), default=0)
+    most = _memory() + MEMORY
+    check = _watch(top, lines)
     with _stuck_alarm(opening):
         while stack:
-            if line and time.monotonic() >= look_at:
-                look_at = time.monotonic() + LOOK_EVERY_S
-                if _free(top) < line:
-                    raise SpaceFell(errno.ENOSPC, f"free space fell under {line / 1024**3:.0f} GiB during the walk", top)
+            check()
             cur, region, level = stack.pop()
             try:
                 opening[0] = cur
@@ -158,7 +179,7 @@ def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: i
                     continue
                 while True:
                     # Asked at every batch, also after the last one: a single folder can hold millions of names.
-                    if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss > most:
+                    if _memory() > most:
                         raise OSError(errno.ENOMEM, f"the walk needs over {MEMORY >> 20} MiB of memory", cur)
                     count = lib.getattrlistbulk(fd, wanted, buf, room, options)
                     if count < 0:
@@ -192,6 +213,52 @@ def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: i
             finally:
                 os.close(fd)
             _add(sizes.setdefault(region, [0, 0, 0, 0]), [total, files, written, read])
+    return sizes, unread
+
+
+def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines: Iterable[int] = ()
+                 ) -> tuple[dict[str, list[int]], list[str]]:
+    """What `walk` gives, with calls that every system has. A second hard link adds nothing, but nothing here says that
+    two files share their blocks, so a reflink counts in full. It stays on the file system of `top`."""
+    named, links, device = set(named), _Seen(), os.stat(top).st_dev
+    sizes: dict[str, list[int]] = {}
+    unread: list[str] = []
+    opening: list[str | None] = [None]
+    stack = [(top, top, 0)]
+    most, check = _memory() + MEMORY, _watch(top, lines)
+    with _stuck_alarm(opening):
+        while stack:
+            check()
+            if _memory() > most:
+                raise OSError(errno.ENOMEM, f"the walk needs over {MEMORY >> 20} MiB of memory", stack[-1][0])
+            cur, region, level = stack.pop()
+            total = files = written = read = 0
+            try:
+                opening[0] = cur  # what is mounted here may never answer
+                if os.lstat(cur).st_dev != device:
+                    continue
+                with os.scandir(cur) as names:
+                    opening[0] = None
+                    for entry in names:
+                        if entry.is_dir(follow_symlinks=False):
+                            own = level + 1 <= depth or entry.path in named
+                            stack.append((entry.path, entry.path if own else region, level + 1))
+                            continue
+                        try:
+                            seen = entry.stat(follow_symlinks=False)
+                        except OSError:  # it went away meanwhile
+                            continue
+                        files += 1
+                        written, read = max(written, seen.st_mtime), max(read, seen.st_atime)
+                        if seen.st_nlink < 2 or links.first(seen.st_ino):
+                            total += seen.st_blocks * 512
+            except (_Stuck, PermissionError):
+                unread.append(cur)
+            except OSError:
+                pass
+            finally:
+                opening[0] = None
+            _add(sizes.setdefault(region, [0, 0, 0, 0]), [total, files, int(written), int(read)])
     return sizes, unread
 
 
@@ -280,16 +347,26 @@ def reads_everything() -> bool:
 
 
 def survey(named: Iterable[str] = (), lines: Iterable[int] = ()) -> dict[str, Any] | None:
-    """One picture of the disk, or None where this Mac's call does not exist.
+    """One picture of the disk, or None on a system it does not know.
 
     `rows` are (kind, path, bytes, files, last write, last read). Kinds: `folder`, `open` (deleted, still held),
     `volume`, `unseen` (held on the data volume, but in no folder that could be read), `free`; and `unread`, a folder
     in the home that could not be read, with no size. The disk moves during the walk, so volumes and free space are
     the mean of a reading before it and one after.
     """
+    began, home = time.monotonic(), os.path.realpath(os.path.expanduser("~"))
+    if sys.platform == "linux":
+        before = os.statvfs(home)
+        sizes, unread = walk_plainly(home, named=[os.path.realpath(path) for path in named], depth=HOME_DEPTH, lines=lines)
+        after = os.statvfs(home)
+        used, free = (sum(blocks) // 2 * before.f_frsize for blocks in (
+            (before.f_blocks - before.f_bfree, after.f_blocks - after.f_bfree), (before.f_bavail, after.f_bavail)))
+        rows = [("folder", path, *row) for path, row in fold(sizes).items()]
+        rows += [("unread", path, 0, 0, 0, 0) for path in unread]
+        rows += [("unseen", "", used - sum(row[0] for row in sizes.values()), 0, 0, 0), ("free", "", free, 0, 0, 0)]
+        return {"rows": rows, "whole": whole(sizes), "seconds": round(time.monotonic() - began, 1)}
     if sys.platform != "darwin" or not os.path.isdir(DATA):
         return None
-    began, home = time.monotonic(), os.path.realpath(os.path.expanduser("~"))
     skip = () if reads_everything() else [DATA + os.path.join(home, name) for name in ASKS_FIRST]
     before = volumes()
     sizes, unread = walk(DATA, named=[DATA + os.path.realpath(path) for path in named], skip=skip, lines=lines)

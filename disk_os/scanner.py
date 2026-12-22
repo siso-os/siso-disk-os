@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from disk_os.btrfs import detect_engine
+from disk_os.holders import surveys
 from disk_os.policy import Policy
 from disk_os.sight import SpaceFell, survey
 from disk_os.tracker import auto_resolve_cleared_fingerprints, open_or_bump_issue
@@ -944,15 +945,16 @@ SNAPSHOT_MISSING_S = 3 * 3600
 
 def refresh_snapshot(policy: Policy, db_path: str, issues_path: str | None = None, lines: tuple[int, ...] = ()
                      ) -> dict[str, Any]:
-    """Take a snapshot when the newest is an hour old. With none for three hours, open an issue that says why.
+    """Take a whole-disk snapshot when the newest is an hour old. With none for three hours, open an issue that says why.
+    A quick scan in between is no whole one.
 
     `space_fell`: free space fell under one of `lines` meanwhile, so cleaning is more urgent than measuring."""
     def age() -> float:
         if not os.path.isfile(db_path):
             return float("inf")
         with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)) as conn:
-            newest = conn.execute("SELECT max(ts) FROM snapshots").fetchone()[0]
-        return time.time() - newest if newest else float("inf")
+            taken = surveys(conn)
+        return time.time() - taken[-1][1] if taken else float("inf")
 
     out: dict[str, Any] = {"taken": False}
     try:
