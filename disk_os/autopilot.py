@@ -1255,7 +1255,8 @@ def run_guard(
     nothing and nothing new has become old enough to touch, the cycle is skipped, and the low-space issue says who
     holds the disk instead.
 
-    First of all, whatever the floor says, finished working copies go (INV-33), once an hour.
+    First of all, whatever the floor says, finished working copies go (INV-33), once an hour; below the floor after a
+    third of their quiet hours.
 
     Independently, a tmpfs `tmp_roots` entry at or above `tmp_pressure_pct` triggers a tmp-only sweep with
     lowered age gates under its own 15-minute cooldown (INV-25).
@@ -1266,7 +1267,7 @@ def run_guard(
     out: dict[str, Any] = {"free_bytes": free, "floor_bytes": floor_b, "below_floor": free < floor_b}
     if policy.finished_copies and (not apply or _due(store, FINISHED_STAMP, 3600.0)):
         with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-            out["finished"] = sweep_finished(policy, store, apply, issues_path)
+            out["finished"] = sweep_finished(finished.sooner(policy) if free < floor_b else policy, store, apply, issues_path)
         if apply and out["finished"].get("stopped"):  # there is more to do: the next guard goes on instead of waiting
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(os.path.dirname(store.db_path), FINISHED_STAMP))

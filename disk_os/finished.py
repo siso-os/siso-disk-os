@@ -198,6 +198,12 @@ def _copies(roots: tuple[str, ...]) -> list[str]:
     return sorted(found)
 
 
+def sooner(policy: Policy) -> Policy:
+    """The rule for a machine short of space: a third of the quiet hours. What keeps work safe is the proof, not the wait."""
+    rule = policy.finished_copies
+    return replace(policy, finished_copies={**rule, **{k: rule[k] / 3 for k in ("landed_hours", "pushed_hours") if k in rule}})
+
+
 def sweep(policy: Policy, store: LeaseStore, apply: bool = False, limit: int = 40, budget_s: float = 300.0) -> dict[str, Any]:
     """Remove every finished copy, or only say which. One at a time, and git looks once more before each.
 
