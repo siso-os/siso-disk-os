@@ -42,6 +42,8 @@ def claimed():
     with pool() as state:
         return state.total
 
+OUTSIDE = {name: value for name, value in os.environ.items() if name != "SISO_DISK_JOB"}  # these tests may be part of a job themselves
+
 
 class GateTests(Local):
     def setUp(self):
@@ -61,7 +63,7 @@ class GateTests(Local):
         """A shell that waits, says when it starts and then does its job. Reading ends when the job does."""
         done = subprocess.Popen(["bash", "-c", f'"$0" -c "$BOOT" --pid $$ --path "$HOME" "$@"; echo at $(date +%s%N); {script}',
                                  sys.executable, *args],
-                                env={**os.environ, "BOOT": BOOT, "AVAIL": str(avail), **env}, text=True,
+                                env={**OUTSIDE, "BOOT": BOOT, "AVAIL": str(avail), **env}, text=True,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.shells.append(done.pid)
         self.addCleanup(done.wait)
