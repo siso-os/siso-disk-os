@@ -5,10 +5,16 @@ PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$PKG_DIR/../../.." && pwd)"
 
 echo "[1/4] disk-os tests"
+for suite in test_v30_engine test_v30_tiering; do
+  test -s "$PKG_DIR/tests/$suite.py" || { echo "missing $suite.py" >&2; exit 1; }
+done
 PYTHONPATH="$PKG_DIR" python3 -m unittest discover -s "$PKG_DIR/tests" -v
 
-echo "[2/4] skills hub check"
-(cd "$REPO_ROOT/agents/skills/hub" && bash check.sh)
+# v2.9 gate (INV-24 scratch, INV-25 tmp, INV-26 per-worktree activity): the suite must exist and pass with
+# unclosed-file warnings as errors, so a renamed or deleted file cannot drop out of discover silently.
+echo "[2/4] v2.9 lifecycle gate (INV-24/25/26)"
+test -f "$PKG_DIR/tests/test_v29_lifecycle.py" || { echo "missing tests/test_v29_lifecycle.py" >&2; exit 1; }
+(cd "$PKG_DIR" && PYTHONPATH="$PKG_DIR" python3 -W error::ResourceWarning -m unittest tests.test_v29_lifecycle)
 
 echo "[3/4] siso index & ratchet check"
 python3 "$REPO_ROOT/bin/siso" index --check

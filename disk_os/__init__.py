@@ -1,3 +1,5 @@
 """SISO Disk OS core package."""
 
-__version__ = "0.1.0"
+from disk_os.release import VERSION
+
+__version__ = VERSION

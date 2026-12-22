@@ -22,7 +22,7 @@ maps live only in the operator's private `~/.config/siso-disk/` (`fleet.json`, `
    Network walls back this up: one tailnet ACL tag per tenant, no cross-tag SSH by default.
 3. **Unknown is a state, not a zero.** Every heartbeat field is a number or `null`; `null` renders
    "unknown" and blocks "All clear". A node whose heartbeat is older than 3 h is `STALE`, and STALE is the alert.
-   Burn rate with fewer than 6 samples or under 12 h of history is `learning`, never "999 days".
+   Each rate needs at least 6 distinct readings contributing to valid slopes over 12 h or more. In v2.7.1+, `gbpd_24h` and `gbpd_7d` independently use `-1` for learning. Zero means measured flat or increasing free space. At or below the floor, `days_to_floor` is always zero, even while learning.
 4. **Releases, not copies.** Nodes run a tagged, sha256-verified release. Rings: operator workstation →
    always-on server (48 h clean) → client nodes. Heartbeat carries version; the page flags skew > 1 minor.
    Rollback is the previous release dir.

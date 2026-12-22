@@ -16,9 +16,7 @@ def _state_dir() -> str:
     state_home = os.environ.get(
         "XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state")
     )
-    d = os.path.join(state_home, "siso-disk")
-    os.makedirs(d, exist_ok=True)
-    return d
+    return os.path.join(state_home, "siso-disk")
 
 
 def default_local_issues_path() -> str:

@@ -42,7 +42,8 @@ def _real_local_fs_tmpdir() -> str:
 
 class V23KernelsFleetTests(unittest.TestCase):
     def test_v23_clone_deps_gates_and_real_btrfs_or_apfs_reflink(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        # /tmp itself: an agent's TMPDIR is a NOCOW (+C) folder, which clone_deps refuses before any gate below.
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             src = os.path.join(tmp, "src-wt")
             dst = os.path.join(tmp, "dst-wt")
             os.makedirs(os.path.join(src, "node_modules", ".pnpm"))

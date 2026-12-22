@@ -98,11 +98,16 @@ class Phase2AdversarialTests(unittest.TestCase):
 
     # 2. Standalone clone (.git dir) refused by quarantine; non-git dir refused
     def test_02_standalone_clone_and_non_git_refused(self) -> None:
-        wt, primary, _ = _make_linked_worktree(self.lanes, "linked-1")
+        wt, primary, remote = _make_linked_worktree(self.lanes, "linked-1")
         self.assertTrue(os.path.isfile(os.path.join(wt, ".git")))
         self.assertTrue(os.path.isdir(os.path.join(primary, ".git")))
         with self.assertRaises(SafetyRefusal) as ctx:
             quarantine_worktree(primary, self.policy, self.store)
+        self.assertIn("must not move", str(ctx.exception), "its linked worktree would break")
+        alone = os.path.join(self.lanes, "alone")
+        _git(self.lanes, "clone", "-q", remote, alone)
+        with self.assertRaises(SafetyRefusal) as ctx:
+            quarantine_worktree(alone, self.policy, self.store)
         self.assertIn("standalone clone", str(ctx.exception))
 
         raw = os.path.join(self.lanes, "plain-scratch")
@@ -417,11 +422,11 @@ class Phase2AdversarialTests(unittest.TestCase):
             capture_output=True,
         )
         siso_root = os.path.join(self.tmp, "siso-house")
-        donga_root = os.path.join(self.tmp, "donga-house")
+        client_root = os.path.join(self.tmp, "client-house")
         payload = os.path.join(siso_root, "scratch-dump")
         os.makedirs(os.path.join(payload, "nested"))
         os.makedirs(os.path.join(payload, "empty-dir"))
-        os.makedirs(donga_root)
+        os.makedirs(client_root)
         with open(os.path.join(payload, "a.bin"), "wb") as fh:
             fh.write(os.urandom(16384))
         with open(os.path.join(payload, "nested", "b.txt"), "w") as fh:
@@ -430,13 +435,13 @@ class Phase2AdversarialTests(unittest.TestCase):
 
         # Forbidden tenant label refused!
         with self.assertRaises(ArchiveError) as ctx_ten:
-            vault_offload_restic(payload, restic_repo, pw, self.store, tenant="donga", allowed_tenants=("siso", "halo"))
+            vault_offload_restic(payload, restic_repo, pw, self.store, tenant="client", allowed_tenants=("siso", "demo"))
         self.assertEqual(ctx_ten.exception.exit_code, 2)
 
         # Allowed tenant label pointing at WRONG house path refused by source-prefix binding!
         with self.assertRaises(ArchiveError) as ctx_bind:
             vault_offload_restic(
-                donga_root,
+                client_root,
                 restic_repo,
                 pw,
                 self.store,
@@ -458,7 +463,7 @@ class Phase2AdversarialTests(unittest.TestCase):
         )
         self.assertGreaterEqual(res["verified_entries"], 5)
         self.assertTrue(os.path.isdir(os.path.join(self.tmp, "ledger", "siso")))
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "ledger", "donga")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "ledger", "client")))
 
     # 30. Real loopback Btrfs filesystem test (btime, same-subvol rename, EXDEV refusal, anchored rmdir-beneath)
     def test_30_real_loopback_btrfs_subvolumes(self) -> None:

@@ -144,6 +144,18 @@ class LeaseStore:
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS offload_events (
+                    op_id TEXT REFERENCES intents(op_id), state TEXT, ts INTEGER, ref TEXT,
+                    PRIMARY KEY(op_id,state)
+                );
+                CREATE TRIGGER IF NOT EXISTS offload_transition AFTER UPDATE OF state ON intents
+                WHEN NEW.state IN ('QUARANTINED','PURGED') AND EXISTS
+                    (SELECT 1 FROM offload_events WHERE op_id=NEW.op_id AND state='RESTORE_VERIFIED')
+                BEGIN
+                    INSERT OR IGNORE INTO offload_events VALUES(NEW.op_id,
+                        CASE NEW.state WHEN 'QUARANTINED' THEN 'LOCAL_QUARANTINE' ELSE 'PURGED' END,
+                        NEW.updated_at, '');
+                END;
                 CREATE TABLE IF NOT EXISTS receipts (
                     receipt_id TEXT PRIMARY KEY,
                     tenant TEXT NOT NULL,
@@ -625,6 +637,21 @@ class LeaseStore:
         finally:
             conn.close()
 
+    def verify_scratch_proof(self, receipt_id: str, tenant: str, path: str) -> dict[str, Any] | None:
+        """INV-24: the SCRATCH_PROOF receipt bound to exactly (tenant, path), with its proofs, or None."""
+        real_path = os.path.realpath(path)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT tenant, path, action, proofs_json, dest_kind, dest_ref FROM receipts WHERE receipt_id=?",
+                (receipt_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row or row[2] != "SCRATCH_PROOF" or row[0] != tenant or os.path.realpath(row[1]) != real_path:
+            return None
+        return {"tenant": row[0], "path": row[1], "proofs": json.loads(row[3]), "dest_kind": row[4], "dest_ref": row[5]}
+
     def record_receipt(
         self,
         tenant: str,
@@ -731,6 +758,12 @@ class LeaseStore:
                 # P2-8: Crashed/OOM'd hibernation releases HIBERNATING fence cleanly instead of wedging workspace forever.
                 self.update_intent(op_id, "PENDING", "ABORTED_PARTIAL", "ACTIVE")
                 reconciled.append({"op_id": op_id, "resolution": "RELEASED_CRASHED_HIBERNATION"})
+            elif action == "FINISHED_COPY":  # git has the commit either way, so what is on the disk decides
+                if dst_path and os.path.lexists(dst_path):  # half gone: the next `finished` sweep ends it
+                    continue
+                gone = not os.path.lexists(src_path)
+                self.update_intent(op_id, state, "REMOVED" if gone else "ABORTED_PARTIAL", "REMOVED" if gone else "ACTIVE")
+                reconciled.append({"op_id": op_id, "resolution": "COPY_GONE" if gone else "COPY_STILL_THERE"})
             elif state == "PENDING" and action == "COMPACT_SQLITE":
                 bak_path = payload.get("backup")
                 if src_matches:

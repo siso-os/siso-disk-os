@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -12,6 +13,7 @@ import shutil
 import stat as stat_mod
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -34,6 +36,9 @@ class StatxInfo:
 
 
 _HELPER_CACHE: str | None = None
+# Told of more changes than it can pass on, macOS drops the notices and every service that follows files looks at
+# everything again. So a delete stays under this many entries a second.
+DELETES_A_SECOND = 1000
 
 
 def _source_path() -> str:
@@ -119,6 +124,60 @@ def statx_info(path: str) -> StatxInfo:
     )
 
 
+def _rename_exclusive(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+    # Darwin <sys/stdio.h>. Plain POSIX rename would replace a racing destination.
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    except AttributeError as exc:
+        raise FsOpError("renameatx_np unavailable", 2) from exc
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if rename(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 0x00000004):  # RENAME_EXCL
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _darwin_rename(src_parent: str, src: str, dst_parent: str, dst: str, dev: int, ino: int) -> dict:
+    if any(not n or "/" in n or n in (".", "..") or "\0" in n for n in (src, dst)):
+        raise FsOpError("rename requires single component names", 2)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    moved = False
+    with contextlib.ExitStack() as stack:
+        def pin(path: str) -> int:
+            if not os.path.isabs(path) or ".." in path.split("/"):
+                raise FsOpError("unsafe parent", 2)
+            fd = os.open("/", flags)
+            stack.callback(os.close, fd)
+            for part in filter(None, path.split("/")):
+                fd = os.open(part, flags, dir_fd=fd)
+                stack.callback(os.close, fd)
+            if os.fstat(fd).st_dev != dev:
+                raise FsOpError("parent device mismatch", 2)
+            return fd
+
+        try:
+            a, b = pin(src_parent), pin(dst_parent)
+            child = os.open(src, flags, dir_fd=a)
+            stack.callback(os.close, child)
+            st = os.fstat(child)
+            if (st.st_dev, st.st_ino) != (dev, ino):
+                raise FsOpError("source identity changed", 2)
+            def verify_parents() -> None:
+                for path, fd in ((src_parent, a), (dst_parent, b)):
+                    if not os.path.samestat(os.lstat(path), os.fstat(fd)):
+                        raise FsOpError("parent replaced", 4 if moved else 2)
+            verify_parents()
+            if not os.path.samestat(st, os.lstat(src, dir_fd=a)):
+                raise FsOpError("source replaced", 2)
+            _rename_exclusive(a, src, b, dst)
+            moved = True
+            verify_parents()
+            if not os.path.samestat(st, os.lstat(dst, dir_fd=b)):
+                raise FsOpError("renamed inode mismatch", 4)
+        except OSError as exc:
+            raise FsOpError(f"Darwin exclusive rename: {exc}", 4 if moved else 2) from exc
+    return {"ok": True, "engine": "renameatx_np", "dev": dev, "ino": ino}
+
+
 def safe_rename(
     src_parent: str,
     src_name: str,
@@ -127,7 +186,9 @@ def safe_rename(
     expected_dev: int,
     expected_ino: int,
 ) -> dict[str, Any]:
-    """Atomic same-subvolume rename pinned via openat2 + fstat + renameat2(RENAME_NOREPLACE)."""
+    """Atomic no-replace directory move, pinned to the source inode."""
+    if sys.platform == "darwin":
+        return _darwin_rename(src_parent, src_name, dst_parent, dst_name, expected_dev, expected_ino)
     return _run_helper(
         [
             "safe-rename",
@@ -157,7 +218,7 @@ def _posix_safe_rmdir_beneath(
     expected_dev: int,
     expected_ino: int,
 ) -> dict[str, Any]:
-    """Descriptor-pinned O_NOFOLLOW recursive delete for macOS / non-Linux POSIX hosts."""
+    """Descriptor-pinned O_NOFOLLOW recursive delete at a steady pace, for any POSIX host."""
     if os.path.isabs(rel_path) or not rel_path:
         raise FsOpError(f"rel_path must be relative and non-empty: {rel_path!r}", 2)
     parts = [p for p in rel_path.split("/") if p]
@@ -178,8 +239,16 @@ def _posix_safe_rmdir_beneath(
             raise FsOpError(f"cross-device/mount boundary refused at {name!r}", 2)
         return cfd
 
-    def _drain_dir_fd(dfd: int, dev_pin: int) -> int:
-        removed = 0
+    gone, since = 0, time.monotonic()
+
+    def _count() -> None:
+        nonlocal gone, since
+        gone += 1
+        if gone % 100 == 0:
+            time.sleep(max(0.0, since + 100 / DELETES_A_SECOND - time.monotonic()))
+            since = time.monotonic()
+
+    def _drain_dir_fd(dfd: int, dev_pin: int) -> None:
         # Collect entry names from fd; os.listdir(fd) works on Linux & macOS.
         for name in os.listdir(dfd):
             if name in (".", ".."):
@@ -187,21 +256,18 @@ def _posix_safe_rmdir_beneath(
             st = os.lstat(name, dir_fd=dfd)
             if stat_mod.S_ISLNK(st.st_mode):
                 os.unlink(name, dir_fd=dfd)
-                removed += 1
             elif stat_mod.S_ISDIR(st.st_mode):
                 if st.st_dev != dev_pin:
                     raise FsOpError(f"cross-device mount refused inside {name!r}", 2)
                 cfd = _open_child_dir(dfd, name, dev_pin)
                 try:
-                    removed += _drain_dir_fd(cfd, dev_pin)
+                    _drain_dir_fd(cfd, dev_pin)
                 finally:
                     os.close(cfd)
                 os.rmdir(name, dir_fd=dfd)
-                removed += 1
             else:
                 os.unlink(name, dir_fd=dfd)
-                removed += 1
-        return removed
+            _count()
 
     anchor_fd = os.open(anchor_dir, os.O_RDONLY | o_dir | o_nofollow)
     cur_fd = anchor_fd
@@ -225,11 +291,11 @@ def _posix_safe_rmdir_beneath(
             tst = os.fstat(tfd)
             if tst.st_dev != expected_dev or tst.st_ino != expected_ino:
                 raise FsOpError("opened target (dev, ino) mismatch (TOCTOU)", 4)
-            removed = _drain_dir_fd(tfd, expected_dev)
+            _drain_dir_fd(tfd, expected_dev)
         finally:
             os.close(tfd)
         os.rmdir(leaf, dir_fd=cur_fd)
-        return {"ok": True, "removed": removed + 1, "engine": "posix-dirfd"}
+        return {"ok": True, "removed": gone + 1, "engine": "posix-dirfd"}
     finally:
         for fd in reversed(opened):
             try:

@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import time
 from typing import Any
 
+from disk_os import move_guard
 from disk_os.fs_ops import FsOpError, safe_rename, safe_rmdir_beneath, safe_rmdir_tree, statx_info
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.policy import Policy
 from disk_os.scanner import _is_sensitive_ignored, discover_live_proc_paths, discover_service_referenced_paths
 
 QUARANTINE_HOLD_S = 24 * 3600
+SCRATCH_QUARANTINE_HOLD_S = 72 * 3600
 PRIMARY_PROTECTED_NAMES = frozenset({"main", "live", "lander", "read-trunk", "ci-runner"})
 
 
@@ -130,6 +133,24 @@ def _mutation_preflight(
     return {"head_oid": head_oid, "branch": branch, "unpushed": unpushed}
 
 
+def _scratch_preflight(real_path: str, policy: Policy) -> dict[str, Any]:
+    """INV-24 preflight for a proof-carrying scratch entry (no L2 requirement, never L0, never outside a root)."""
+    lvl, reason = policy.classify(real_path)
+    if lvl == "L0":
+        raise SafetyRefusal(f"L0 sacred refusal: {real_path} ({reason})", 2)
+    parent = os.path.dirname(real_path)
+    if not any(parent == root for root in policy.scratch_roots):
+        raise SafetyRefusal(f"scratch refusal: {real_path} is not a top-level child of a declared scratch root", 2)
+    if not os.path.isdir(real_path) or os.path.islink(real_path):
+        raise SafetyRefusal(f"target missing or not a real directory: {real_path}", 2)
+    secrets, l0_hit = _exhaustive_secret_and_l0_scan(real_path, policy)
+    if l0_hit:
+        raise SafetyRefusal(f"L0 descendant refusal: {l0_hit}", 2)
+    if secrets > 0:
+        raise SafetyRefusal(f"L4 refusal (INV-02): {secrets} ignored secret/DB file(s) in {real_path}", 4)
+    return {"head_oid": None, "branch": "SCRATCH", "unpushed": 0}
+
+
 def _quarantine_dir_for(target_path: str, quarantine_root: str | None = None) -> str:
     parent = os.path.dirname(os.path.realpath(target_path))
     return quarantine_root or os.path.join(parent, ".siso-quarantine")
@@ -146,12 +167,22 @@ def quarantine_worktree(
     require_linked_worktree: bool = True,
     simulate_crash_after_move: bool = False,
     _allow_short_hold_for_test: bool = False,
+    *,
+    require_l2: bool = True,
+    scratch_proof: str | None = None,
+    extra_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Two-phase atomic quarantine pinned by openat2 + fstat + renameat2(RENAME_NOREPLACE)."""
+    """Two-phase atomic quarantine pinned by openat2 + fstat + renameat2(RENAME_NOREPLACE).
+
+    `require_l2=False` is only for INV-24 scratch entries: it needs a SCRATCH_PROOF receipt bound to this exact
+    (tenant, path) and swaps the worktree preflight for the scratch preflight (L0, root, secrets).
+    """
     if hold_seconds < QUARANTINE_HOLD_S and not _allow_short_hold_for_test:
         raise SafetyRefusal(
             f"minimum quarantine hold is {QUARANTINE_HOLD_S}s (24h); got {hold_seconds}s", 2
         )
+    if os.path.islink(os.path.abspath(wt_path)):
+        raise SafetyRefusal("symlink quarantine refused", 2)
     real_path = os.path.realpath(wt_path)
 
     # Check active leases and live /proc before preflight.
@@ -164,8 +195,18 @@ def quarantine_worktree(
     service_refs = discover_service_referenced_paths()
     if any(sp == real_path or sp.startswith(real_path + os.sep) for sp in service_refs):
         raise LeaseError(f"installed systemd/LaunchAgent service references {real_path}", 3)
+    move_guard.require(real_path)  # a decision pin or a worktree's git store in here: never move it
 
-    pre = _mutation_preflight(real_path, policy, require_linked_worktree=require_linked_worktree)
+    proof_rcpt: dict[str, Any] | None = None
+    if require_l2:
+        if scratch_proof is not None:
+            raise SafetyRefusal("scratch_proof is only valid with require_l2=False", 2)
+        pre = _mutation_preflight(real_path, policy, require_linked_worktree=require_linked_worktree)
+    else:
+        proof_rcpt = store.verify_scratch_proof(scratch_proof, tenant, real_path) if scratch_proof else None
+        if proof_rcpt is None:
+            raise SafetyRefusal(f"L4 refusal: require_l2=False needs a SCRATCH_PROOF receipt bound to ({tenant}, {real_path})", 4)
+        pre = _scratch_preflight(real_path, policy)
     if pre["unpushed"] > 0:
         if not allow_unpushed_with_receipt or not store.verify_archive_receipt(
             allow_unpushed_with_receipt, tenant, pre["head_oid"], real_path
@@ -178,7 +219,7 @@ def quarantine_worktree(
     stx = statx_info(real_path)
     q_base = _quarantine_dir_for(real_path, quarantine_root)
     os.makedirs(q_base, exist_ok=True)
-    if os.lstat(q_base).st_dev != stx.dev:
+    if os.path.islink(q_base) or os.lstat(q_base).st_dev != stx.dev:
         raise SafetyRefusal("quarantine directory must be on the same subvolume/device (EXDEV)", 2)
 
     now = int(time.time())
@@ -201,6 +242,8 @@ def quarantine_worktree(
             "purge_after": purge_after,
             "archive_receipt": allow_unpushed_with_receipt,
             "require_linked_worktree": require_linked_worktree,
+            "scratch_proof": scratch_proof,
+            **(extra_payload or {}),
         },
         workspace_state="QUARANTINING",
     )
@@ -239,6 +282,7 @@ def quarantine_worktree(
         "quarantined_at": now,
         "purge_after": purge_after,
         "archive_receipt": allow_unpushed_with_receipt,
+        "scratch_proof": scratch_proof,
     }
     meta_path = os.path.join(slot_dir, "quarantine.json")
     with open(meta_path, "w", encoding="utf-8") as fh:
@@ -247,23 +291,73 @@ def quarantine_worktree(
         os.fsync(fh.fileno())
 
     store.update_intent(op_id, "PENDING", "QUARANTINED", "QUARANTINED")
+    proofs: list[dict[str, Any]] = [
+        {"check": "exhaustive-preflight", "dirty": 0, "ignored_secrets": 0},
+        {"check": "unpushed", "count": pre["unpushed"], "archive_receipt": allow_unpushed_with_receipt},
+        {"check": "renameat2-noreplace", "dev": stx.dev, "ino": stx.ino},
+    ]
+    if proof_rcpt is not None:
+        proofs.append({"check": "scratch-proof", "receipt_id": scratch_proof, "hold_seconds": hold_seconds})
     rcpt = store.record_receipt(
         tenant=tenant,
         action="QUARANTINE",
-        level="L2",
+        level="L2" if require_l2 else "L4-scratch",
         path=real_path,
         head_oid=pre["head_oid"],
         dest_kind="quarantine",
         dest_ref=dst_payload,
         restore_cmd=f"siso-disk undo {op_id}",
-        proofs=[
-            {"check": "exhaustive-preflight", "dirty": 0, "ignored_secrets": 0},
-            {"check": "unpushed", "count": pre["unpushed"], "archive_receipt": allow_unpushed_with_receipt},
-            {"check": "renameat2-noreplace", "dev": stx.dev, "ino": stx.ino},
-        ],
+        proofs=proofs,
         intent_id=op_id,
     )
     return {"op_id": op_id, "receipt_id": rcpt["receipt_id"], "quarantine_path": dst_payload, "purge_after": purge_after}
+
+
+WORKTREE_LOCK_REASON = "siso-disk-quarantine"
+
+
+def lock_linked_worktree(wt_path: str) -> dict[str, Any] | None:
+    """Lock a linked worktree's admin dir so `git worktree prune --expire=now` after ANOTHER lane's purge never
+    drops this lane's metadata while it sits in quarantine (undo must keep working). Returns payload keys or None."""
+    dot_git = os.path.join(wt_path, ".git")
+    if not os.path.isfile(dot_git):
+        return None
+    try:
+        with open(dot_git, "r", encoding="utf-8", errors="ignore") as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    admin = line.split(":", 1)[1].strip()
+    if not os.path.isabs(admin):
+        admin = os.path.normpath(os.path.join(wt_path, admin))
+    common_f = os.path.join(admin, "commondir")
+    if not os.path.isfile(common_f):
+        return None
+    with open(common_f, "r", encoding="utf-8", errors="ignore") as fh:
+        common = os.path.normpath(os.path.join(admin, fh.readline().strip()))
+    lock_f = os.path.join(admin, "locked")
+    if os.path.exists(lock_f):
+        return {"worktree_admin_dir": admin, "worktree_common_dir": common, "worktree_locked_by_us": False}
+    with open(lock_f, "w", encoding="utf-8") as fh:
+        fh.write(WORKTREE_LOCK_REASON + "\n")
+    return {"worktree_admin_dir": admin, "worktree_common_dir": common, "worktree_locked_by_us": True}
+
+
+def release_worktree_lock(payload: dict[str, Any]) -> None:
+    """Remove only a lock this tool wrote (content check), never a person's own `git worktree lock`."""
+    admin = payload.get("worktree_admin_dir")
+    if not admin or not payload.get("worktree_locked_by_us"):
+        return
+    lock_f = os.path.join(str(admin), "locked")
+    try:
+        with open(lock_f, "r", encoding="utf-8", errors="ignore") as fh:
+            if fh.read().strip() != WORKTREE_LOCK_REASON:
+                return
+        os.unlink(lock_f)
+    except OSError:
+        pass
 
 
 def undo_quarantine(op_id: str, store: LeaseStore) -> dict[str, Any]:
@@ -304,6 +398,7 @@ def undo_quarantine(op_id: str, store: LeaseStore) -> dict[str, Any]:
         pass
 
     store.update_intent(op_id, "UNDOING", "UNDONE", "ACTIVE")
+    release_worktree_lock(intent.get("payload", {}))
     rcpt = store.record_receipt(
         tenant=intent["tenant"],
         action="UNDO",
@@ -322,6 +417,7 @@ def purge_quarantine(
     store: LeaseStore,
     policy: Policy | None = None,
     now_override: int | None = None,
+    *, in_window: bool = False,
 ) -> dict[str, Any]:
     """Atomically claim PURGING from QUARANTINED, check SQLite-journaled hold deadline, revalidate, and unlink."""
     intent_peek = store.get_intent(op_id)
@@ -336,6 +432,10 @@ def purge_quarantine(
             f"quarantine hold active ({purge_after - now}s remaining); refusing early purge", 2
         )
 
+    cold = intent_peek["payload"].get("offload")
+    if cold:
+        from disk_os.tiering import verify_purge
+        verify_purge(intent_peek, store, policy)
     # Atomically claim PURGING (blocks concurrent undo_quarantine!).
     intent = store.claim_intent_transition(op_id, "QUARANTINED", "PURGING", "PURGING")
     dst_payload = intent["dst_path"]
@@ -352,6 +452,8 @@ def purge_quarantine(
                 f"pre-purge revalidation failed: l0={l0_hit}, secrets={secrets}", 4
             )
 
+    if cold:
+        before = os.statvfs(dst_payload)
     safe_rmdir_tree(
         os.path.dirname(dst_payload),
         os.path.basename(dst_payload),
@@ -368,18 +470,27 @@ def purge_quarantine(
         pass
 
     store.update_intent(op_id, "PURGING", "PURGED", "PURGED")
+    if cold and not in_window:
+        from disk_os.telemetry import disposition
+        parent = os.path.dirname(slot_dir)
+        after = os.statvfs(parent)
+        disposition(intent["tenant"], "purge", parent, cold["logical"], cold["exclusive"],
+                    (after.f_bavail - before.f_bavail) * after.f_frsize, store.db_path)
     rcpt = store.record_receipt(
         tenant=intent["tenant"],
         action="PURGE",
-        level="L2",
+        level="L3" if cold else "L2",
         path=intent["src_path"],
         head_oid=intent["payload"].get("head_oid"),
         dest_kind="purged",
-        dest_ref=intent["payload"].get("archive_receipt") or "github-merged",
+        dest_ref=cold["digest"] if cold else intent["payload"].get("archive_receipt") or "github-merged",
         proofs=[{"check": "journaled-hold-expired", "purge_after": purge_after, "purged_at": now}],
         intent_id=op_id,
     )
-    return {"op_id": op_id, "purged": True, "receipt_id": rcpt["receipt_id"]}
+    result = {"op_id": op_id, "purged": True, "receipt_id": rcpt["receipt_id"]}
+    if cold:
+        result.update(logical_bytes=cold["logical"], estimated_exclusive_bytes=cold["exclusive"])
+    return result
 
 
 def _git_tracked_and_gitlinks(real_path: str) -> tuple[set[bytes], set[bytes]]:
@@ -464,6 +575,10 @@ def _discover_safe_hibernation_candidates(
                 cst = os.lstat(cand)
             except OSError:
                 continue
+            # os.walk lists directory symlinks even with followlinks=False. Never start a new walk at one.
+            if stat.S_ISLNK(cst.st_mode):
+                skipped.append({"path": cand, "reason": "symlink"})
+                continue
             if cst.st_dev != wt_dev:
                 skipped.append({"path": cand, "reason": "different-device-or-mount"})
                 continue
@@ -497,6 +612,9 @@ def _discover_safe_hibernation_candidates(
                 continue
 
             cand_st = os.lstat(cand)
+            if not stat.S_ISDIR(cand_st.st_mode):
+                skipped.append({"path": cand, "reason": "no-longer-directory"})
+                continue
             safe = True
             skip_reason = ""
             total_bytes = 0
@@ -577,6 +695,8 @@ def hibernate_worktree(
     store: LeaseStore,
     tenant: str = "default",
     dry_run: bool = False,
+    *,
+    min_bytes: int = 0,
 ) -> dict[str, Any]:
     """L1.5 Workspace Hibernation: fenced, anchored at worktree FD, zero tracked/secret/nested-repo loss."""
     real_path = os.path.realpath(wt_path)
@@ -601,12 +721,16 @@ def hibernate_worktree(
     tracked, gitlinks = _git_tracked_and_gitlinks(real_path)
     candidates, skipped = _discover_safe_hibernation_candidates(real_path, policy, tracked, gitlinks)
 
+    planned_bytes = sum(c["bytes"] for c in candidates)
+    if planned_bytes < min_bytes:
+        return {"path": real_path, "dry_run": dry_run, "shed_dirs": [], "reclaimed_bytes": 0,
+                "skipped": skipped, "below_minimum": True}
     if dry_run:
         return {
             "path": real_path,
             "dry_run": True,
             "shed_dirs": [c["path"] for c in candidates],
-            "reclaimed_bytes": sum(c["bytes"] for c in candidates),
+            "reclaimed_bytes": planned_bytes,
             "skipped": skipped,
         }
 
@@ -635,6 +759,8 @@ def hibernate_worktree(
         tracked2, gitlinks2 = _git_tracked_and_gitlinks(real_path)
         candidates2, skipped2 = _discover_safe_hibernation_candidates(real_path, policy, tracked2, gitlinks2)
         skipped = skipped2
+        if sum(c["bytes"] for c in candidates2) < min_bytes:
+            raise SafetyRefusal("hibernation candidates fell below the minimum after fencing", 3)
 
         for item in candidates2:
             # Anchor full relative-path traversal at pinned worktree root FD (RESOLVE_NO_XDEV).
@@ -665,8 +791,9 @@ def hibernate_worktree(
             store.update_intent(op_id, "PENDING", "ROLLED_BACK", "ACTIVE")
         raise
 
+    receipt_id = None
     if removed_paths:
-        store.record_receipt(
+        receipt = store.record_receipt(
             tenant=tenant,
             action="HIBERNATE_L1_5",
             level="L1.5",
@@ -677,11 +804,13 @@ def hibernate_worktree(
             proofs=[{"check": "git-ls-files-z-fenced", "skipped": skipped}],
             intent_id=op_id,
         )
+        receipt_id = receipt["receipt_id"]
 
     return {
         "path": real_path,
         "dry_run": False,
         "shed_dirs": removed_paths,
         "reclaimed_bytes": reclaimed_bytes,
+        "receipt_id": receipt_id,
         "skipped": skipped,
     }

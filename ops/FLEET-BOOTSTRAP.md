@@ -2,6 +2,23 @@
 
 Rebuildable, 1-command onboarding for **Linux workstations**, **macOS servers**, and **client/secondary Macs** — strictly tenant-isolated by profile.
 
+## Before rollout
+
+Upgrade collectors first. Versions before 2.7 have a strict schema that can reject unknown swap, unknown measured
+deltas or a macOS pressure warning. Check each machine locally before enabling any scheduled cleanup.
+
+```bash
+# No installation or cleanup. Use the workload's actual measured peak per worker.
+bin/siso-disk capacity --profile linux-vps --path . --jobs 2 --disk-gib 1 --ram-gib 0.5 --json
+# Prepare only the target profile under ~/.local/state/siso-disk/staged-units/<profile>/.
+bin/siso-disk install-agent --profile linux-vps --stage-only
+```
+
+Staging prepares a local template. It leaves the active role, policy, units and binary unchanged. Prepare it on the intended
+machine for paths and discovery to match. Never transfer a filled-in policy, machine metadata, index or run ledger to another
+client. The Linux VPS profile schedules only the hourly heartbeat. Default disk floors in GiB are 23 for a Linux VPS,
+25 for a Linux workstation, 20 for a Mac client and 30 for a Mac server. Explicit floors take precedence.
+
 ## 1. Install on Any Machine
 
 Clone or sync `siso-disk-os` into `~/.local/share/siso-disk`, then run:
@@ -10,7 +27,7 @@ Clone or sync `siso-disk-os` into `~/.local/share/siso-disk`, then run:
 # Linux developer workstation (Btrfs / ext4 + systemd timers + compiled C11 helper)
 ~/.local/share/siso-disk/bin/siso-disk install-agent --profile linux-workstation
 
-# macOS build / always-on server (APFS + LaunchAgents every 1h/6h)
+# macOS build / always-on server (APFS + hourly guard, daily autopilot)
 ~/.local/share/siso-disk/bin/siso-disk install-agent --profile mac-server
 
 # Secondary or client Mac (strictly local-only policy; zero shared SISO/server mounts)
@@ -28,8 +45,10 @@ Clone or sync `siso-disk-os` into `~/.local/share/siso-disk`, then run:
     - `siso-disk-autopilot.timer` — daily fail-closed L1 cache prune + `>48h` L1.5 hibernation + expired L2 purge + kernel/project audit (`MemoryMax=512M`)
     - `siso-disk-reconcile.timer` — daily crash-intent reconciliation + health check
   - **macOS (`~/Library/LaunchAgents/`):**
-    - `com.siso.disk-scan.plist` — hourly `--fast`
-    - `com.siso.disk-autopilot.plist` — every 6h fail-closed autopilot (respects live `ps` args & all `LaunchAgents/*.plist` referenced paths!)
+    - `com.siso.disk-scan.plist` — hourly `--fast` and heartbeat
+    - `com.siso.disk-guard.plist` — hourly on Mac servers. When an external scan owns the index, the applied guard
+      refreshes the local heartbeat even in cooldown, without scheduling another scan.
+    - `com.siso.disk-autopilot.plist` — daily fail-closed autopilot (respects live `ps` args & all `LaunchAgents/*.plist` referenced paths!)
 - Writes `~/.local/state/siso-disk/machine.json` with host profile, OS, filesystem engine, and installed units.
 
 ## 3. Wire Live Multi-Owner Session Leases (Claude Code & Codex)

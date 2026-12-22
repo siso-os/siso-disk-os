@@ -10,6 +10,7 @@ import time
 import unittest
 from unittest import mock
 
+from disk_os import mutator
 from disk_os.autopilot import optimize_audit, prune_l1_caches, run_autopilot
 from disk_os.fleet import install_agent
 from disk_os.fs_ops import FsOpError, _posix_safe_rmdir_beneath
@@ -26,6 +27,8 @@ from disk_os.tracker import (
     open_or_bump_issue,
     solve_issue,
 )
+os.environ.setdefault("SISO_MOVE_GUARD_DECISIONS", os.devnull)  # empty pin register; the guard has its own suite
+os.environ.setdefault("SISO_MOVE_GUARD_ROOTS", "")  # never the real worktrees, which lead to other disks
 
 
 def _git(cwd: str, *args: str) -> str:
@@ -88,7 +91,8 @@ def _backdate(path: str, hours: float) -> None:
             line = fh.readline().strip()
         if line.startswith("gitdir:"):
             gd = line.split(":", 1)[1].strip()
-            for fn in ("index", "HEAD"):
+            # INV-26: the lane's own reflogs are activity signals too, so an idle fixture ages them as well.
+            for fn in ("index", "HEAD", os.path.join("logs", "HEAD")):
                 p = os.path.join(gd, fn)
                 if os.path.exists(p):
                     os.utime(p, (ts, ts))
@@ -96,7 +100,7 @@ def _backdate(path: str, hours: float) -> None:
             if os.path.isfile(cd_f):
                 with open(cd_f, encoding="utf-8") as cfh:
                     base_g = os.path.normpath(os.path.join(gd, cfh.readline().strip()))
-                for root_r, _, files_r in os.walk(os.path.join(base_g, "refs")):
+                for root_r, _, files_r in [*os.walk(os.path.join(base_g, "refs")), *os.walk(os.path.join(base_g, "logs", "refs"))]:
                     for fr in files_r:
                         try:
                             os.utime(os.path.join(root_r, fr), (ts, ts))
@@ -238,6 +242,105 @@ class V22AutopilotFleetTests(unittest.TestCase):
             self.assertTrue(os.path.isdir(env_dir))
             self.assertTrue(os.path.isdir(outside))
 
+    def test_hibernate_skips_linked_build_and_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, wt = _make_repo_and_worktree(os.path.realpath(tmp), "linked-build")
+            with open(os.path.join(wt, ".gitignore"), "a") as fh:
+                fh.write("node_modules\n")
+            outside = os.path.join(tmp, "shared", "node_modules")
+            os.makedirs(outside)
+            marker = os.path.join(outside, "keep")
+            with open(marker, "wb") as fh:
+                fh.write(b"shared")
+            parent = os.path.join(wt, ".bedrock")
+            os.symlink(os.path.dirname(outside), parent)
+            leaf = os.path.join(wt, "pkg", "node_modules")
+            os.makedirs(os.path.dirname(leaf))
+            os.symlink(outside, leaf)
+            local = os.path.join(wt, "node_modules")
+            os.makedirs(local)
+            policy = Policy(worktree_roots=(os.path.dirname(wt),), policy_source="fixture")
+            store = LeaseStore(os.path.join(tmp, "state.sqlite"), os.path.join(tmp, "ledger"))
+
+            for dry_run in (True, False):
+                result = hibernate_worktree(wt, policy, store, dry_run=dry_run)
+                self.assertEqual(result["shed_dirs"], [local])
+                self.assertEqual({s["path"] for s in result["skipped"] if s["reason"] == "symlink"}, {parent, leaf})
+                self.assertEqual(os.path.isdir(local), dry_run)
+            st = os.stat(outside)
+            for rel in (".bedrock/node_modules", "pkg/node_modules"):
+                with self.assertRaises(FsOpError):
+                    _posix_safe_rmdir_beneath(wt, rel, st.st_dev, st.st_ino)
+            self.assertTrue(os.path.islink(parent) and os.path.islink(leaf))
+            self.assertTrue(os.path.isfile(marker))
+
+    def test_maintenance_walk_count_threshold_and_signed_phase_costs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, wt = _make_repo_and_worktree(tmp, "cost-lane")
+            folder = os.path.join(wt, "node_modules")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "build.bin"), "wb") as fh:
+                fh.write(b"x" * 4096)
+            _backdate(wt, 72)
+            policy = Policy(worktree_roots=(os.path.dirname(wt),), policy_source="fixture")
+            store = LeaseStore(os.path.join(tmp, "state.sqlite"), os.path.join(tmp, "ledger"))
+            def cycle(threshold, apply):
+                with mock.patch.object(mutator, "_discover_safe_hibernation_candidates",
+                                       wraps=mutator._discover_safe_hibernation_candidates) as inventory:
+                    out = run_autopilot(policy, store, apply=apply, min_hib_bytes=threshold, file_issues=False,
+                                        runs_path=os.path.join(tmp, "runs.jsonl"))
+                return inventory.call_count, out
+            passes, planned = cycle(4096, False)
+            self.assertEqual((passes, planned["summary"]["l1_5_hibernated_count"]), (1, 1))
+            self.assertTrue(all(r["net_free_bytes"] is None for r in planned["summary"]["phases"].values()))
+            passes, small = cycle(4097, True)
+            self.assertEqual((passes, small["summary"]["l1_5_hibernated_count"]), (1, 0))
+            self.assertEqual(store.list_intents(), [])
+            self.assertTrue(os.path.isdir(folder))
+            passes, applied = cycle(4096, True)
+            self.assertEqual(passes, 2)
+            self.assertFalse(os.path.exists(folder))
+            self.assertTrue(applied["l1_5_hibernated"][0]["receipt_id"])
+            summary = applied["summary"]
+            phases = summary["phases"]
+            self.assertEqual(sum(r["elapsed_ms"] for r in phases.values()), summary["elapsed_ms"])
+            self.assertEqual(sum(r["net_free_bytes"] for r in phases.values()), summary["net_free_bytes"])
+            self.assertIn("worktrees", phases)
+            self.assertNotIn(tmp, json.dumps(phases))
+
+    def test_minimum_is_rechecked_inside_the_hibernation_fence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, wt = _make_repo_and_worktree(tmp, "shrinking-lane")
+            build = os.path.join(wt, "node_modules", "build.bin")
+            os.makedirs(os.path.dirname(build))
+            with open(build, "wb") as fh:
+                fh.write(b"x" * 4096)
+            policy = Policy(worktree_roots=(os.path.dirname(wt),), policy_source="fixture")
+            store = LeaseStore(os.path.join(tmp, "state.sqlite"), os.path.join(tmp, "ledger"))
+            begin = store.begin_intent
+            def shrink(**kwargs):
+                result = begin(**kwargs)
+                os.truncate(build, 512)
+                return result
+            with mock.patch.object(store, "begin_intent", side_effect=shrink), self.assertRaisesRegex(SafetyRefusal, "minimum"):
+                hibernate_worktree(wt, policy, store, min_bytes=1024)
+            self.assertEqual(os.stat(build).st_size, 512)
+            self.assertEqual(len(store.list_intents(state="ROLLED_BACK")), 1)
+
+    def test_missing_phase_reading_does_not_smear_two_windows_or_erase_the_run_total(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LeaseStore(os.path.join(tmp, "state.sqlite"), os.path.join(tmp, "ledger"))
+            values = [900, 800, OSError("missing"), 500, 650, 650, 650, 650]
+            with mock.patch("disk_os.autopilot._phase_free", side_effect=values):
+                out = run_autopilot(Policy(policy_source="fixture"), store, apply=True, file_issues=False,
+                                    runs_path=os.path.join(tmp, "runs.jsonl"))
+            phases = out["summary"]["phases"]
+            self.assertEqual(phases["cache"]["net_free_bytes"], -100)
+            self.assertIsNone(phases["sessions"]["net_free_bytes"])
+            self.assertIsNone(phases["git"]["net_free_bytes"])
+            self.assertEqual(phases["dedupe"]["net_free_bytes"], 150)
+            self.assertIsInstance(out["summary"]["net_free_bytes"], int)
+
     def test_v22_autopilot_and_tracker_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, wt_idle = _make_repo_and_worktree(tmp, "idle-lane")
@@ -269,11 +372,18 @@ class V22AutopilotFleetTests(unittest.TestCase):
             store = LeaseStore(os.path.join(tmp, "state.sqlite"), os.path.join(tmp, "ledgers"))
             # Lease wt_leased so autopilot MUST skip it.
             store.acquire(wt_leased, "claude", "sess-live", ttl_s=3600, tenant="test")
-            # Quarantine wt_q with expired short hold (test-only flag) so autopilot auto-purges it.
-            q_res = quarantine_worktree(
-                wt_q, pol, store, tenant="test", hold_seconds=1, _allow_short_hold_for_test=True
-            )
-            time.sleep(1.2)
+            # Linux uses the pinned C11 atomic rename helper; macOS uses the Darwin APFS-safe atomic rename path.
+            # On other hosts, prove fail-closed rollback and still exercise the rest of the lifecycle.
+            supports_quarantine = sys.platform in ("linux", "darwin")
+            if supports_quarantine:
+                q_res = quarantine_worktree(
+                    wt_q, pol, store, tenant="test", hold_seconds=1, _allow_short_hold_for_test=True
+                )
+                time.sleep(1.2)
+            else:
+                with self.assertRaisesRegex(SafetyRefusal, "Linux syscall helper unavailable"):
+                    quarantine_worktree(wt_q, pol, store, tenant="test")
+                self.assertEqual(len(store.list_intents(state="ROLLED_BACK")), 1)
 
             issues_p = os.path.join(tmp, "issues.jsonl")
             runs_p = os.path.join(tmp, "runs.jsonl")
@@ -288,7 +398,7 @@ class V22AutopilotFleetTests(unittest.TestCase):
                 runs_path=runs_p,
             )
             self.assertEqual(out["summary"]["l1_5_hibernated_count"], 1)
-            self.assertEqual(out["summary"]["l2_purged_count"], 1)
+            self.assertEqual(out["summary"]["l2_purged_count"], int(supports_quarantine))
             self.assertFalse(os.path.exists(os.path.join(wt_idle, "node_modules")))
             # Dirty edits & .env on hibernated lane MUST stay 100% intact!
             self.assertTrue(os.path.isfile(os.path.join(wt_idle, ".env")))
@@ -297,7 +407,10 @@ class V22AutopilotFleetTests(unittest.TestCase):
             # Leased lane MUST stay untouched!
             self.assertTrue(os.path.isdir(os.path.join(wt_leased, "node_modules")))
             # Expired quarantine MUST be purged cleanly.
-            self.assertEqual(store.get_intent(q_res["op_id"])["state"], "PURGED")
+            if supports_quarantine:
+                self.assertEqual(store.get_intent(q_res["op_id"])["state"], "PURGED")
+            else:
+                self.assertTrue(os.path.isfile(os.path.join(wt_q, "README.md")))
             self.assertTrue(os.path.isfile(runs_p))
 
             # Verify issue deduplication, solve, and task lifecycle.
@@ -370,14 +483,15 @@ class V22AutopilotFleetTests(unittest.TestCase):
 
     def test_v22_fleet_install_agent_sandbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            profile = "mac-client" if sys.platform == "darwin" else "linux-workstation"
             res = install_agent(
-                "mac-client",
+                profile,
                 home_dir=tmp,
                 enable_schedulers=False,
                 overwrite_policy=True,
                 dry_run=False,
             )
-            self.assertEqual(res["profile"], "mac-client")
+            self.assertEqual(res["profile"], profile)
             self.assertTrue(os.path.isfile(os.path.join(tmp, ".config", "siso-disk", "policy.json")))
             self.assertTrue(os.path.isfile(os.path.join(tmp, ".local", "state", "siso-disk", "machine.json")))
             self.assertGreaterEqual(len(res["units"]), 2)
