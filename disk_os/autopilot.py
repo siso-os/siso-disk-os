@@ -30,6 +30,7 @@ from disk_os.mutator import (
 )
 from disk_os.dup_repos import audit_duplicate_repos
 from disk_os.optimize_audit import git_pack_churn_findings
+from disk_os.packs import merge_small_packs
 from disk_os.policy import Policy
 from disk_os.pressure import collect_memory, memory_pressure_reasons
 from disk_os.reapers import (
@@ -873,6 +874,12 @@ def run_autopilot(
             git_res = prune_git_garbage(policy, store, min_age_hours=git_garbage_age_hours, dry_run=dry_run)
         except (OSError, FsOpError) as exc:
             step_errors.append(f"git-garbage:{exc}")
+        merged: dict[str, Any] = {"repos": [], "freed_bytes": 0}
+        try:
+            merged = merge_small_packs(policy, store, dry_run=dry_run)
+        except OSError as exc:
+            step_errors.append(f"git-packs:{exc}")
+        step_errors += [f"git-packs:{r['path']}:{r['error']}" for r in merged["repos"] if "error" in r]
         finish("git")
         dd_res: dict[str, Any] = {"groups": [], "deduped_bytes": 0, "candidate_bytes": 0}
         # A full comparison is optional and can run for 15 minutes. Keep the cheaper tiers available
@@ -1015,6 +1022,7 @@ def run_autopilot(
         total_reclaimed = (
             sum(p.get("logical_bytes", 0) for p in purged_ops)
             + l1_res["reclaimed_bytes"] + eph_res["reclaimed_bytes"] + hib_bytes_total + git_res["reclaimed_bytes"]
+            + merged["freed_bytes"]
             + int(scr_res.get("reclaimed_bytes", 0)) + int(tmp_res.get("reaped_bytes", 0))
         )
         summary = {
@@ -1025,6 +1033,8 @@ def run_autopilot(
             "escalated": escalated,
             "git_garbage_count": git_res["removed_count"],
             "git_garbage_reclaimed_bytes": git_res["reclaimed_bytes"],
+            "git_packs_merged": sum(r["packs"] - r.get("packs_after", 1) for r in merged["repos"]),
+            "git_packs_freed_bytes": merged["freed_bytes"],
             "dedupe_bytes": dd_bytes,
             "dedupe_deferred_for": deferred,
             "dedupe_bytes_note": "logical upper bound; see df_free_after_bytes",
@@ -1083,6 +1093,7 @@ def run_autopilot(
             "l1": l1_res,
             "l1_sessions": eph_res,
             "git_garbage": git_res,
+            "git_packs": merged,
             "dedupe": dd_res,
             "native_prunes": native_res,
             "l1_5_hibernated": hibernated,
