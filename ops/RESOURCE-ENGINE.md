@@ -36,7 +36,7 @@ One pass covers the data volume. VM disks count what they hold, not what they pr
 
 ### When the disk is short and nothing is left to free
 
-Once an hour the guard removes finished working copies, whatever the free space is. It does this before the snapshot, which can take long on a crowded machine. When free space falls under the floor or the alarm line during the snapshot, the snapshot stops and the guard cleans again at once. The policy switches it on:
+Once an hour the guard removes finished working copies, whatever the free space is. Below the floor a copy waits a third of its usual quiet hours, because the proof on the remote keeps the work safe, not the wait. It does this before the snapshot, which can take long on a crowded machine. When free space falls under the floor or the alarm line during the snapshot, the snapshot stops and the guard cleans again at once. The policy switches it on:
 
 ```json
 "finished_copies": {

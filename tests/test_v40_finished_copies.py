@@ -362,6 +362,15 @@ class Finished(V29Base):
             guard()
         self.assertEqual([row["path"] for row in guard()["removed"]], [deep], "no hour of waiting")
 
+    def test_a_machine_short_of_space_waits_a_third_as_long(self) -> None:
+        path = self.copy("lately")
+        self.assertEqual(self.sweep(replace(self.policy, finished_copies={"landed_hours": 24}))["removed"], [])
+        policy = replace(self.policy, finished_copies={"landed_hours": 18})
+        guard = lambda free: run_guard(policy, self.store, floor_gib=30, free_bytes=free << 30)["finished"]  # noqa: E731
+        self.assertEqual(guard(31)["removed"], [])
+        self.assertEqual([row["path"] for row in guard(29)["removed"]], [path])
+        self.assertEqual(finished.sooner(self.policy).finished_copies, {"landed_hours": 2, "pushed_hours": 16, "rebuilt": [".out"]})
+
     def test_undo_refuses_a_place_that_is_taken_and_can_be_tried_again(self) -> None:
         path = self.copy("taken")
         [gone] = self.sweep()["removed"]
