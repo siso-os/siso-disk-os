@@ -739,6 +739,8 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             f"GUARD [{elapsed_ms}ms]: free={format_bytes(data['free_bytes'])} floor={format_bytes(data['floor_bytes'])} "
             f"action={data.get('action')}"
         )
+        if data.get("file_watcher", {}).get("action", "none") != "none":
+            print(f"  file watcher: {format_bytes(data['file_watcher'].get('bytes', 0))}, {data['file_watcher']['action']}")
         if data.get("snapshot", {}).get("taken"):
             print(f"  snapshot #{data['snapshot']['id']} taken in {data['snapshot']['seconds']}s")
         for line in _finished_lines(data.get("finished") or {}):

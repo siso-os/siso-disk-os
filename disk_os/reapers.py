@@ -10,6 +10,8 @@
   holding `/tmp` + `code_sign_clone` locks) and dead clones. `reap_orphaned_headless_browsers` terminates verified
   abandoned headless test browsers (`PPID=1`, `--headless`, disposable temp `--user-data-dir`, age >= gate, `0` TCP CDP
   clients), and `clone_belongs_to_live_browser` keeps the clone of any browser that is genuinely still running.
+- macOS's file watcher: `fseventsd` holds missed work in memory when many files change, never gives it back and keeps
+  a processor busy. 22 Dec: 6.6 GiB after 22 hours, 4 MiB after a restart. macOS starts a new one at once.
 - Native prunes: tool-owned cleanup (`brew cleanup`, `pnpm store prune`, ...) declared in policy, run only below
   the floor, each bounded and measured by the free-space delta.
 """
@@ -552,3 +554,39 @@ def run_native_prunes(policy: Policy, dry_run: bool = True, timeout_s: float = 6
         entry["free_delta_bytes"] = eng.fs_health("/").df_free_bytes - before
         results.append(entry)
     return results
+
+
+FILE_WATCHER = "fseventsd"
+RESTART_FILE_WATCHER = ("/usr/bin/sudo", "-n", "/usr/bin/killall", "-TERM", FILE_WATCHER)
+
+
+def _said(*command: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, text=True, timeout=20, check=False)
+
+
+def file_watcher() -> tuple[int, int] | None:
+    """(pid, bytes) of macOS's file watcher, or None. `top` counts what macOS compressed, too: `ps` showed 2 of 6.5 GiB."""
+    try:
+        pid = _said("/usr/bin/pgrep", "-x", FILE_WATCHER).stdout.split()[:1]
+        rows = _said("/usr/bin/top", "-l", "1", "-pid", *pid, "-stats", "pid,mem").stdout if pid else ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"^(\d+)\s+([\d.]+)([BKMG])[+-]?\s*$", rows, re.M)
+    return (int(found[1]), int(float(found[2]) * 1024 ** "BKMG".index(found[3]))) if found else None
+
+
+def restart_file_watcher(pid: int, wait_s: float = 10.0) -> str:
+    """Empty when a new one runs, else what went wrong."""
+    try:
+        done = _said(*RESTART_FILE_WATCHER)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)[:200]
+    if done.returncode:
+        return (done.stderr or done.stdout).strip()[:200] or f"exit {done.returncode}"
+    until = time.monotonic() + wait_s
+    while time.monotonic() < until:
+        now = file_watcher()
+        if now and now[0] != pid:
+            return ""
+        time.sleep(0.5)
+    return f"process {pid} did not stop"

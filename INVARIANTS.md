@@ -40,3 +40,5 @@ Every invariant below exists because a live filesystem check or adversarial revi
 - **INV-34 (Git packs)** Many small packs become one only where git's own tidying is off (`gc.auto=0`), only through `git repack --geometric`,
   and with every object kept, reached by a branch or not. `.keep` packs, packs over 100 MB and L0 repositories stay as they are, and nothing
   starts without room for the merged pack.
+- **INV-35 (File watcher, macOS)** The one system process Disk OS restarts is the file watcher `fseventsd`, only over the policy's
+  `file_watcher_limit_gib`, at most every three hours, and only with TERM. A failed restart opens an issue and nothing stronger is tried.

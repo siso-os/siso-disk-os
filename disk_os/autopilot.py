@@ -36,8 +36,10 @@ from disk_os.pressure import collect_memory, memory_pressure_reasons
 from disk_os.reapers import (
     _running_browser_starts,
     clone_belongs_to_live_browser,
+    file_watcher,
     prune_git_garbage,
     reap_orphaned_headless_browsers,
+    restart_file_watcher,
     run_native_prunes,
 )
 from disk_os.scanner import (
@@ -1112,6 +1114,7 @@ GUARD_STAMP = "guard-last-escalation"
 TMP_GUARD_STAMP = "guard-last-tmp-sweep"
 FINISHED_STAMP = "guard-last-finished-copies"
 ALARM_STAMP = "guard-alarm-told"
+WATCHER_STAMP = "guard-last-file-watcher-restart"
 ALARM_CLEARS_ABOVE = 5 * 1024**3
 
 
@@ -1172,6 +1175,30 @@ def _due(store: LeaseStore, name: str, every_s: float) -> bool:
     with open(stamp, "w", encoding="utf-8") as fh:
         fh.write(str(int(time.time())))
     return True
+
+
+def guard_file_watcher(policy: Policy, store: LeaseStore, apply: bool, issues_path: str | None = None) -> dict[str, Any]:
+    """Restart a bloated file watcher (INV-35), at most every three hours, and an issue when that fails."""
+    found = file_watcher()
+    if not found:
+        return {"action": "not-measured"}
+    out: dict[str, Any] = {"bytes": found[1], "action": "none"}
+    if found[1] < policy.file_watcher_limit_gib * 1024**3:
+        return out
+    if not apply:
+        return {**out, "action": "would-restart"}
+    if not _due(store, WATCHER_STAMP, 3 * 3600.0):
+        return {**out, "action": "restarted-lately"}
+    failed = restart_file_watcher(found[0])
+    if failed:
+        out["issue"] = open_or_bump_issue(
+            title=f"macOS's file watcher holds {found[1] / 1024**3:.1f} GiB of memory and could not be restarted",
+            severity="HIGH", category="capacity", detail=failed, fingerprint="file-watcher:bloated", opened_by="autopilot",
+            local_path=issues_path, recommended_fix="Allow the command in `disk_os/reapers.py`, RESTART_FILE_WATCHER, in sudoers.",
+        ).get("id")
+        return {**out, "action": f"failed: {failed}"}
+    auto_resolve_cleared_fingerprints(set(), ("file-watcher:",), issues_path)
+    return {**out, "action": "restarted"}
 
 
 def sweep_finished(policy: Policy, store: LeaseStore, apply: bool, issues_path: str | None = None) -> dict[str, Any]:
@@ -1265,6 +1292,8 @@ def run_guard(
     free = health.df_free_bytes if free_bytes is None else free_bytes
     floor_b = int(floor_gib * 1024**3)
     out: dict[str, Any] = {"free_bytes": free, "floor_bytes": floor_b, "below_floor": free < floor_b}
+    if policy.file_watcher_limit_gib:
+        out["file_watcher"] = guard_file_watcher(policy, store, apply, issues_path)
     if policy.finished_copies and (not apply or _due(store, FINISHED_STAMP, 3600.0)):
         with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
             out["finished"] = sweep_finished(finished.sooner(policy) if free < floor_b else policy, store, apply, issues_path)

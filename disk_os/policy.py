@@ -95,6 +95,8 @@ class Policy:
     finished_copies: dict[str, Any] = field(default_factory=dict)
     # Who is told, once, when free space falls below a line: {"below_gib": 25, "command": [...]}. The text is on stdin.
     alarm: dict[str, Any] = field(default_factory=dict)
+    # macOS: restart the system's file watcher once it holds this much memory. 0: never.
+    file_watcher_limit_gib: float = 0.0
     # Processors that heavy jobs share (disk_os/gate.py). Fewer than the machine has when something else always needs some.
     job_cores: float | None = None
     profile: str = ""
@@ -218,6 +220,7 @@ class Policy:
                          if isinstance(one, dict) and "limit_gib" in one),
             finished_copies=finished,
             alarm=alarm,
+            file_watcher_limit_gib=_num("file_watcher_limit_gib", 0.0, 0.0, 1024.0),
             cold_tiers=raw.get("cold_tiers", {}),
             tmp_roots=_paths("tmp_roots"),
             tmp_classes=tuple(classes),

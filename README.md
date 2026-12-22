@@ -128,7 +128,13 @@ can prove a disk breach but never a successful fit. Nothing is transmitted. [Fle
 Use `autopilot` for a preview. Its logical size is the sum of candidate file sizes. Only applied runs report
 `net_free_bytes`, the signed change in free space over the run, including unrelated writes. The fleet uses this same
 measure over the last 24 hours. A missing measurement is unknown. Under RAM pressure automatic dedupe waits until
-the next cycle. Disk OS never kills a process to release memory.
+the next cycle. Disk OS never kills your processes to release memory. One system process is the exception, and only
+when the policy says so:
+
+macOS's file watcher, `fseventsd`, can grow to gigabytes on a Mac where many files change, and it never shrinks. With
+`"file_watcher_limit_gib": 3` the guard restarts it above 3 GiB, at most every three hours. That needs one line in
+sudoers: `you ALL=(root) NOPASSWD: /usr/bin/killall -TERM fseventsd`. Programs already running then miss file changes: Node
+ones until they watch one more file or folder, others may need a restart.
 
 A clean-up also merges small git packs where git's own tidying is off (`gc.auto=0`) and 50 or more have piled up.
 Partial clones pile them up fast: asked about a commit it lacks, git downloads that commit's whole history again. A
