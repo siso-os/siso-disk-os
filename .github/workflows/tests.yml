@@ -1,0 +1,35 @@
+# Runs in the public copy, where this folder is the whole repository.
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install gitleaks, which the archive needs before it pushes anything
+        run: |
+          case "$(uname -s)" in
+            Linux) build=linux_x64 sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;;
+            Darwin) build=darwin_arm64 sum=b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_$build.tar.gz"
+          echo "$sum  gitleaks.tgz" | shasum -a 256 -c -
+          mkdir tools && tar xzf gitleaks.tgz -C tools gitleaks
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - run: python3 --version && python3 -m unittest discover -s tests

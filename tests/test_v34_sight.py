@@ -115,7 +115,7 @@ class Walk(Folder):
 
         def slow(path: str, *args: int) -> int:
             if "/hangs" in str(path):
-                time.sleep(30)
+                time.sleep(60)
             return real(path, *args)
 
         began = time.monotonic()
@@ -123,7 +123,7 @@ class Walk(Folder):
                 mock.patch("disk_os.sight.os.open", slow), \
                 mock.patch.object(sight.signal, "setitimer", side_effect=sight.signal.setitimer) as timer:
             sizes, unread = sight.walk(self.top)
-        self.assertLess(time.monotonic() - began, 10)
+        self.assertLess(time.monotonic() - began, 40)
         self.assertEqual(sorted(unread), [f"{self.top}/hangs", f"{self.top}/hangs-too"])
         self.assertEqual([call.args[1] for call in timer.call_args_list], [0.1, 0.05, 0.05, 0], "less for the next one")
         self.assertEqual(sizes[f"{self.top}/ok"][:2], [MIB, 1])

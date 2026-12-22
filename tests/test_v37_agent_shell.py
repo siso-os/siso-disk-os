@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import resource
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks/agent-shell.sh"
@@ -59,13 +59,18 @@ class AgentShellTests(unittest.TestCase):
             names = {self.run_in(shell, WRAPPED.format("true npm test", mark))[1][1] for mark in ("1a2b", "3c4d")}
             self.assertEqual(names, {"true npm test' < /dev/null"})
 
+    @staticmethod
+    def worked():
+        """Processor time of the shells so far: a busy machine doesn't change it."""
+        return sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])
+
     def test_a_long_script_loses_no_time(self):
         long = ": one ordinary line of a script\n" * 1500 + ": " + "word " * 12000  # Linux takes 128 KB at most.
         for shell in SHELLS:
             for command in (long, long + "\nfalse && npm test; :"):
-                began = time.monotonic()
+                before = self.worked()
                 asked = self.run_in(shell, command)[1]
-                self.assertLess(time.monotonic() - began, 5)
+                self.assertLess(self.worked() - before, 5)
                 self.assertEqual(bool(asked), command != long)
 
     def test_a_person_and_a_part_of_a_job_never_ask(self):

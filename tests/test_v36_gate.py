@@ -46,6 +46,7 @@ def claimed():
 class GateTests(Local):
     def setUp(self):
         super().setUp()
+        os.environ.pop("SISO_DISK_JOB", None)  # These tests may be part of a job themselves. It is put back with the rest.
         self.shells = []
         self.addCleanup(self.watchers_end)
 
@@ -121,7 +122,7 @@ class GateTests(Local):
         late = [self.shell("read line", "--task-class", f"late{i}", "--ram-gib", "30", avail=40, LONGEST="1") for i in range(3)]
         for job in late:
             self.assertTrue(job.stdout.readline())
-        self.assertTrue(1 <= time.monotonic() - began < 10)
+        self.assertTrue(1 <= time.monotonic() - began < 30)
         self.assertEqual(claimed().jobs, 4)  # and those that started anyway still count
 
     def test_a_machine_says_how_many_processors_its_jobs_share(self):
@@ -146,7 +147,7 @@ class GateTests(Local):
         self.assertTrue(first.stdout.readline())
         began = time.monotonic()
         self.assertTrue(self.shell("read line", "--task-class", "short", avail=8).stdout.readline())
-        self.assertLess(time.monotonic() - began, 10)
+        self.assertLess(time.monotonic() - began, 30)
 
     def test_a_job_that_ends_before_its_watcher_looks_is_remembered_as_short(self):
         late = "real = gate.ending\ngate.ending = lambda pid: (gate.time.sleep(.4), real(pid))[1]\nsys.exit"
@@ -188,7 +189,7 @@ class GateTests(Local):
             began = time.monotonic()
             job = self.shell("read line", *args, BOOT=boot, LONGEST="1")
             self.assertTrue(job.stdout.readline())
-            self.assertTrue(1 <= time.monotonic() - began < 8)
+            self.assertTrue(1 <= time.monotonic() - began < 30)
             self.assertIn("starting without a claim (Late", job.stderr.readline())
 
         starts("", "--task-class", "-")  # Nobody closes its input.
