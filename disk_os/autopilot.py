@@ -1,21 +1,48 @@
 """Fail-closed autonomous cleanup engine (L1 cache + agent-session scratch, L1.5 hibernate, expired L2 purge) & kernel optimizer."""
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
+import re
 import socket
+import sqlite3
+import subprocess
 import time
 from typing import Any
 
+from disk_os.archive import ArchiveError
 from disk_os.btrfs import detect_engine
+from disk_os.dedupe import dedupe_policy_groups
 from disk_os.ephemeral import prune_ephemeral_sessions
 from disk_os.fs_ops import FsOpError, run_lock, safe_rmdir_beneath
+from disk_os import finished
+from disk_os.holders import holders, in_words, nothing_to_free, too_big
 from disk_os.leases import LeaseError, LeaseStore
-from disk_os.mutator import SafetyRefusal, hibernate_worktree, purge_quarantine
+from disk_os.mutator import (
+    SafetyRefusal,
+    _mutation_preflight,
+    hibernate_worktree,
+    lock_linked_worktree,
+    purge_quarantine,
+    quarantine_worktree,
+    release_worktree_lock,
+)
+from disk_os.dup_repos import audit_duplicate_repos
+from disk_os.optimize_audit import git_pack_churn_findings
 from disk_os.policy import Policy
+from disk_os.pressure import collect_memory, memory_pressure_reasons
+from disk_os.reapers import (
+    _running_browser_starts,
+    clone_belongs_to_live_browser,
+    prune_git_garbage,
+    reap_orphaned_headless_browsers,
+    run_native_prunes,
+)
 from disk_os.scanner import (
     _bounded_tree_size,
     _git_mtime_sig,
+    _git_ro,
     _has_allowlisted_build_dir,
     _is_sensitive_ignored,
     _resolve_git_dir,
@@ -23,9 +50,14 @@ from disk_os.scanner import (
     discover_service_referenced_paths,
     discover_worktrees,
     inspect_sqlite_db,
+    inspect_worktree,
 )
+from disk_os.scratch import _present_locally, git_run, house_for_path, live_remote_oids, sweep_scratch
+from disk_os.tmpwatch import max_used_pct, sweep_tmp, tmpfs_roots_health
 from disk_os.tracker import (
+    _read_jsonl,
     auto_resolve_cleared_fingerprints,
+    default_runs_log_path,
     open_or_bump_issue,
     record_autopilot_run,
 )
@@ -67,43 +99,80 @@ def _macos_vm_swap_bytes() -> int:
     return total
 
 
-def _worktree_newest_activity_ns(wt_path: str, policy: Policy, cutoff_ns: int) -> int | None:
-    """P1-3: True newest activity mtime across git refs, index, HEAD, and non-hibernation source files.
+def _read_first_line(path: str) -> str:
+    with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+        return fh.readline().strip()
 
-    Short-circuits immediately as soon as any file/ref newer than `cutoff_ns` is found.
+
+def _common_git_dir(gd: str) -> str:
+    """Linked worktrees keep shared refs in `commondir`; a main checkout's git dir is its own common dir."""
+    commondir_f = os.path.join(gd, "commondir")
+    if os.path.isfile(commondir_f):
+        try:
+            cd_rel = _read_first_line(commondir_f)
+        except OSError:
+            return gd
+        if cd_rel:
+            return os.path.normpath(os.path.join(gd, cd_rel))
+    return gd
+
+
+def worktree_activity_ns(wt_path: str) -> tuple[int | None, str]:
+    """INV-26: newest *worktree-scoped* git activity (stat only, never a shared common-dir file).
+
+    `packed-refs`, `FETCH_HEAD` and `ORIG_HEAD` move whenever ANY lane of the repo fetches, packs or rebases,
+    so reading them made every sibling lane look busy forever. Signals, in order: the worktree root, its own
+    index and HEAD file, `<gitdir>/logs/HEAD`, the checked-out branch's reflog `<common>/logs/<ref>` and loose
+    ref file. Only when none of the ref signals exist does it fall back to `git log -1 --format=%ct HEAD`.
+    Returns (newest_ns, source); (None, "not-git") when the path is not a readable checkout.
     """
     sig = _git_mtime_sig(wt_path)
-    if sig is None:
-        return None
-    newest = max(sig)
-    if newest > cutoff_ns:
-        return newest
-
-    # Check resolved branch ref (commits update refs/heads/<branch> or packed-refs, not HEAD!).
     gd = _resolve_git_dir(wt_path)
-    if gd:
+    if sig is None or not gd:
+        return (None, "not-git")
+    newest, source = sig[0], "worktree-root"
+    for val, name in ((sig[1], "index"), (sig[2], "head-file")):
+        if val > newest:
+            newest, source = val, name
+    candidates: list[tuple[str, str]] = [(os.path.join(gd, "logs", "HEAD"), "reflog-head")]
+    try:
+        head_txt = _read_first_line(os.path.join(gd, "HEAD"))
+    except OSError:
+        head_txt = ""
+    if head_txt.startswith("ref:"):
+        ref_rel = head_txt.split(":", 1)[1].strip()
+        if ref_rel.startswith("refs/") and ".." not in ref_rel.split("/"):
+            common = _common_git_dir(gd)
+            candidates.append((os.path.join(common, "logs", ref_rel), "reflog-branch"))
+            candidates.append((os.path.join(common, ref_rel), "loose-ref"))
+    ref_seen = False
+    for path, name in candidates:
         try:
-            with open(os.path.join(gd, "HEAD"), "r", encoding="utf-8", errors="ignore") as fh:
-                head_txt = fh.readline().strip()
-            if head_txt.startswith("ref:"):
-                ref_rel = head_txt.split(":", 1)[1].strip()
-                # Linked worktrees store shared refs in commondir.
-                commondir_f = os.path.join(gd, "commondir")
-                base_git = gd
-                if os.path.isfile(commondir_f):
-                    with open(commondir_f, "r", encoding="utf-8", errors="ignore") as cfh:
-                        cd_rel = cfh.readline().strip()
-                    if cd_rel:
-                        base_git = os.path.normpath(os.path.join(gd, cd_rel))
-                for ref_cand in (os.path.join(base_git, ref_rel), os.path.join(base_git, "packed-refs")):
-                    if os.path.exists(ref_cand):
-                        rm = os.lstat(ref_cand).st_mtime_ns
-                        if rm > newest:
-                            newest = rm
-                            if newest > cutoff_ns:
-                                return newest
+            m = os.lstat(path).st_mtime_ns
         except OSError:
-            pass
+            continue
+        ref_seen = True
+        if m > newest:
+            newest, source = m, name
+    if not ref_seen:
+        rc, out = _git_ro(wt_path, ["log", "-1", "--format=%ct", "HEAD"])
+        if rc == 0 and out.strip().isdigit():
+            ct_ns = int(out.strip()) * 1_000_000_000
+            if ct_ns > newest:
+                newest, source = ct_ns, "git-log"
+    return (newest, source)
+
+
+def _worktree_newest_activity(wt_path: str, policy: Policy, cutoff_ns: int) -> tuple[int | None, str]:
+    """(newest activity ns, source) across worktree-scoped git signals and non-hibernation source files.
+
+    Short-circuits as soon as anything newer than `cutoff_ns` is found. An unreadable walk counts as activity.
+    """
+    newest, source = worktree_activity_ns(wt_path)
+    if newest is None:
+        return (None, source)
+    if newest > cutoff_ns:
+        return (newest, source)
 
     # Walk non-hibernation source files to catch edits in subdirectories without `git add`.
     hib_skip = set(policy.hibernation_dirs) | {".git"}
@@ -118,23 +187,28 @@ def _worktree_newest_activity_ns(wt_path: str, policy: Policy, cutoff_ns: int) -
         try:
             dm = os.lstat(cur).st_mtime_ns
             if dm > newest:
-                newest = dm
+                newest, source = dm, "file-walk"
                 if newest > cutoff_ns:
-                    return newest
+                    return (newest, source)
         except OSError:
-            return cutoff_ns + 1
+            return (cutoff_ns + 1, "walk-error")
         for fn in files:
             try:
                 fm = os.lstat(os.path.join(cur, fn)).st_mtime_ns
                 if fm > newest:
-                    newest = fm
+                    newest, source = fm, "file-walk"
                     if newest > cutoff_ns:
-                        return newest
+                        return (newest, source)
             except OSError:
-                return cutoff_ns + 1
+                return (cutoff_ns + 1, "walk-error")
     if walk_failed:
-        return cutoff_ns + 1
-    return newest
+        return (cutoff_ns + 1, "walk-error")
+    return (newest, source)
+
+
+def _worktree_newest_activity_ns(wt_path: str, policy: Policy, cutoff_ns: int) -> int | None:
+    """Backward-compatible wrapper: newest activity ns only (see `_worktree_newest_activity`)."""
+    return _worktree_newest_activity(wt_path, policy, cutoff_ns)[0]
 
 
 def _cache_entry_is_safe(
@@ -143,6 +217,7 @@ def _cache_entry_is_safe(
     policy: Policy,
     cutoff: float | None = None,
     max_entries: int = 50_000,
+    allow_nested_symlinks: bool = False,
 ) -> tuple[bool, str, int, float]:
     """Fail-closed walk of a single L1 cache child entry: zero symlinks/mounts/.git/.env/L0 + true newest mtime."""
     try:
@@ -202,7 +277,11 @@ def _cache_entry_is_safe(
                 dst = os.lstat(dp)
             except OSError:
                 return (False, "unreadable-subdir", 0, time.time())
-            if os.path.islink(dp) or dst.st_dev != root_dev or os.path.ismount(dp):
+            if os.path.islink(dp):
+                if allow_nested_symlinks:
+                    continue  # never followed: os.walk(followlinks=False) and the dirfd delete unlink the link itself
+                return (False, "nested-mount-or-symlink", 0, newest_mtime)
+            if dst.st_dev != root_dev or os.path.ismount(dp):
                 return (False, "nested-mount-or-symlink", 0, newest_mtime)
             if sacred_inside and any(dp == sp or dp.startswith(sp + os.sep) for sp in sacred_inside):
                 return (False, "contains-L0", 0, newest_mtime)
@@ -221,7 +300,7 @@ def _cache_entry_is_safe(
                 fst = os.lstat(fp)
             except OSError:
                 return (False, "unreadable-file", 0, time.time())
-            if os.path.islink(fp):
+            if os.path.islink(fp) and not allow_nested_symlinks:
                 return (False, "nested-symlink-file", 0, newest_mtime)
             if sacred_inside and any(fp == sp or fp.startswith(sp + os.sep) for sp in sacred_inside):
                 return (False, "contains-L0", 0, newest_mtime)
@@ -252,6 +331,8 @@ def prune_l1_caches(
 
     live_now = discover_live_proc_paths()
     live_ts = time.monotonic()
+    browser_starts: list[float] | None = None
+    browsers_checked = False
 
     for cache_root in policy.cache_paths:
         if not os.path.isdir(cache_root) or os.path.islink(cache_root):
@@ -301,7 +382,18 @@ def prune_l1_caches(
                     skipped.append({"path": cand, "reason": "service-referenced"})
                     continue
 
-                safe, why, sz, newest_mtime = _cache_entry_is_safe(cand, root_st.st_dev, policy, cutoff=cutoff)
+                # Browser code-sign clones (app bundles full of framework symlinks): keep a running browser's own.
+                is_clone_root = real_root.endswith(".code_sign_clone")
+                if is_clone_root:
+                    if not browsers_checked:
+                        browser_starts = _running_browser_starts()
+                        browsers_checked = True
+                    if clone_belongs_to_live_browser(est, browser_starts):
+                        skipped.append({"path": cand, "reason": "live-browser-clone"})
+                        continue
+                safe, why, sz, newest_mtime = _cache_entry_is_safe(
+                    cand, root_st.st_dev, policy, cutoff=cutoff, allow_nested_symlinks=is_clone_root
+                )
                 if not safe:
                     skipped.append({"path": cand, "reason": why})
                     continue
@@ -539,6 +631,35 @@ def optimize_audit(policy: Policy) -> dict[str, Any]:
             }
         )
 
+    findings.extend(git_pack_churn_findings(policy))
+
+    dup_report = audit_duplicate_repos(policy)
+    for dup in dup_report["duplicate_clones"]:
+        paths = ", ".join(c["path"] for c in dup["clones"])
+        findings.append(
+            {
+                "fingerprint": f"git:duplicate-clone:{dup['remote']}",
+                "severity": "WARN",
+                "category": "duplicate-repos",
+                "title": f"Duplicate Git clone ({dup['count']}x): {dup['remote']}",
+                "detail": f"Separate primary clones share the same origin remote: {paths}",
+                "recommended_fix": dup["recommended_fix"],
+                "estimated_reclaim_bytes": 0,
+            }
+        )
+    if dup_report["rogue_primary_worktrees"]:
+        findings.append(
+            {
+                "fingerprint": "git:stale-or-rogue-worktrees",
+                "severity": "WARN",
+                "category": "duplicate-repos",
+                "title": f"{len(dup_report['rogue_primary_worktrees'])} linked copies in a folder for whole clones",
+                "detail": ", ".join(dup_report["rogue_primary_worktrees"]),
+                "recommended_fix": "`siso-disk finished` says why each one stays. The guard removes the finished ones.",
+                "estimated_reclaim_bytes": 0,
+            }
+        )
+
     findings.sort(key=lambda f: ({"CRITICAL": 0, "WARN": 1, "INFO": 2}.get(f["severity"], 3), -f["estimated_reclaim_bytes"]))
     return {
         "engine": health.engine,
@@ -547,6 +668,121 @@ def optimize_audit(policy: Policy) -> dict[str, Any]:
         "estimated_reclaim_bytes": sum(f["estimated_reclaim_bytes"] for f in findings),
         "findings": findings,
     }
+
+
+def lane_dirty_save_files(wt_real: str, policy: Policy) -> list[str]:
+    """Files `lane-dirty-save` wrote for this lane in `<house>/_data/dirty-save/` (`<slug>__<sha8>.*`).
+
+    The key is the lane path relative to its worktree root with every run of other characters squeezed to `_`.
+    Any file carrying one of this lane's slugs counts, whatever its hash suffix: a saved copy means unsaved work.
+    """
+    house = house_for_path(wt_real)
+    if not house:
+        return []
+    ds = os.path.join(house, "_data", "dirty-save")
+    try:
+        names = os.listdir(ds)
+    except OSError:
+        return []
+    rels: set[str] = set()
+    for root in policy.worktree_roots:
+        if wt_real.startswith(root + os.sep):
+            rels.add(os.path.relpath(wt_real, root))
+    parts = wt_real.split(os.sep)
+    rels.update({os.sep.join(parts[-2:]), parts[-1]})
+    slugs = tuple(re.sub(r"[^A-Za-z0-9._-]+", "_", rel) + "__" for rel in rels if rel)
+    return sorted(n for n in names if n.startswith(slugs))
+
+
+def head_on_live_remote(wt: str, cache: dict[str, set[str] | None]) -> tuple[bool, str]:
+    """HEAD must be an ancestor of (or equal to) an OID a remote reports right now via `git ls-remote`."""
+    live, errors, n_remotes = live_remote_oids(wt, cache)
+    if n_remotes == 0:
+        return (False, "no-remote")
+    if errors:
+        return (False, errors[0])
+    local = _present_locally(wt, live)
+    rc, out, _ = git_run(wt, ["rev-list", "--count", "HEAD", "--not", *local, "--"])
+    if rc != 0:
+        return (False, "rev-list-failed")
+    return (out.strip() == b"0", "head-not-on-live-remote")
+
+
+def _l2_quarantine_stage(
+    policy: Policy,
+    store: LeaseStore,
+    wts: list[str],
+    apply: bool,
+    max_per_run: int,
+) -> dict[str, Any]:
+    """Quarantine clean lanes idle for `l2_quarantine_idle_days` (INV-26 activity) whose HEAD a live remote has."""
+    out: dict[str, Any] = {"enabled": policy.l2_quarantine_idle_days > 0, "quarantined": [], "skipped": [], "reasons": {}}
+    if not out["enabled"]:
+        return out
+    cutoff_ns = int((time.time() - policy.l2_quarantine_idle_days * 86400.0) * 1e9)
+    t3_root = os.path.realpath(os.path.expanduser(os.path.join("~", ".t3", "worktrees")))
+    live = discover_live_proc_paths()
+    service_refs = discover_service_referenced_paths()
+    ls_cache: dict[str, set[str] | None] = {}
+
+    def _skip(path: str, reason: str) -> None:
+        key = reason.split(":", 1)[0]
+        out["reasons"][key] = out["reasons"].get(key, 0) + 1
+        if len(out["skipped"]) < 40:
+            out["skipped"].append({"path": path, "reason": reason})
+
+    for wt in wts:
+        if len(out["quarantined"]) >= max_per_run:
+            break
+        real = os.path.realpath(wt)
+        if real == t3_root or real.startswith(t3_root + os.sep):
+            _skip(real, "t3-worktree")
+            continue
+        if policy.classify(real)[0] != "L2":
+            _skip(real, f"not-L2:{policy.classify(real)[0]}")
+            continue
+        saved = lane_dirty_save_files(real, policy)
+        if saved:
+            _skip(real, f"lane-dirty-save:{saved[0]}")
+            continue
+        newest, source = _worktree_newest_activity(real, policy, cutoff_ns)
+        if newest is None or newest > cutoff_ns:
+            _skip(real, f"active:{source}")
+            continue
+        if store.active_owners_for_path(real):
+            _skip(real, "active-lease")
+            continue
+        rep = inspect_worktree(real, policy, live, estimate_hib=False, service_refs=service_refs)
+        if rep is None or rep.level != "L2":
+            _skip(real, f"scanner:{rep.blocker if rep else 'unreadable'}")
+            continue
+        try:
+            _mutation_preflight(real, policy)
+        except SafetyRefusal as exc:
+            _skip(real, f"preflight:{exc}")
+            continue
+        ok, why = head_on_live_remote(real, ls_cache)
+        if not ok:
+            _skip(real, why)
+            continue
+        if not apply:
+            out["quarantined"].append({"path": real, "dry_run": True})
+            continue
+        lock = lock_linked_worktree(real) or {}
+        try:
+            q = quarantine_worktree(real, policy, store, tenant=_infer_tenant_label(real),
+                                    extra_payload={"l2_quarantine": True, **lock})
+        except (SafetyRefusal, LeaseError, FsOpError, OSError) as exc:
+            release_worktree_lock(lock)
+            _skip(real, f"quarantine-refused:{exc}")
+            continue
+        out["quarantined"].append({"path": real, "op_id": q["op_id"], "purge_after": q["purge_after"]})
+    return out
+
+
+def _phase_free() -> int | None:
+    fs = os.statvfs("/")
+    return fs.f_bavail * fs.f_frsize if fs.f_frsize > 0 and fs.f_bavail >= 0 else None
 
 
 def run_autopilot(
@@ -561,8 +797,17 @@ def run_autopilot(
     file_issues: bool = True,
     issues_path: str | None = None,
     runs_path: str | None = None,
+    git_garbage_age_hours: float = 24.0,
+    dedupe_budget_s: float = 300.0,
+    escalated: bool = False,
+    trigger: str = "schedule",
+    max_l2_quarantine_per_run: int = 15,
+    max_scratch_entries: int = 50,
 ) -> dict[str, Any]:
-    """Fail-closed autonomous cleanup cycle under exclusive run_lock."""
+    """Fail-closed autonomous cleanup cycle under exclusive run_lock.
+
+    `escalated=True` (set by `guard` below the floor) also runs the policy's tool-native prunes.
+    """
     # P1-4: Never apply unattended mutations without an explicit machine policy file!
     if apply and policy.policy_source == "builtin-default":
         raise SafetyRefusal(
@@ -576,64 +821,137 @@ def run_autopilot(
         host = machine or socket.gethostname()
         health_before = detect_engine("/").fs_health("/")
 
+        # Only signed movement on the root filesystem is observable. Other writers share these windows.
+        phases: dict[str, dict[str, int | None]] = {}
+        last_ms = 0
+        last_free = health_before.df_free_bytes if apply else None
+
+        def finish(phase: str, end_free: int | None = None) -> None:
+            nonlocal last_ms, last_free
+            if apply and end_free is None:
+                try:
+                    end_free = _phase_free()
+                except OSError:
+                    pass  # A missing sample invalidates both adjacent deltas, never the maintenance run.
+            elapsed = int((time.monotonic() - t0) * 1000)
+            change = end_free - last_free if last_free is not None and end_free is not None else None
+            phases[phase] = {"elapsed_ms": elapsed - last_ms, "net_free_bytes": change}
+            last_ms, last_free = elapsed, end_free
+
         # P1-5: Reconcile only truly abandoned intents (>=15m old) under exclusive run_lock.
         reconciled = store.reconcile_crashed_intents(min_age_s=900) if apply else []
+        # Reap verified orphaned 0-CDP-client headless test browsers before L1 cache/clone & tmp sweeps.
+        browser_reap = reap_orphaned_headless_browsers(store=store, min_age_s=600, dry_run=dry_run)
 
+        finish("setup")
         l1_res = prune_l1_caches(policy, store, min_age_hours=cache_age_hours, dry_run=dry_run)
+        finish("cache")
         eph_res = prune_ephemeral_sessions(policy, store, min_idle_hours=min_idle_hours, dry_run=dry_run)
+        finish("sessions")
+        step_errors: list[str] = []
+        # v2.9 stages record a phase only when the policy enables them, so older policies keep identical windows.
+        scr_res: dict[str, Any] = {"reaped_count": 0, "rescued_count": 0, "held_count": 0, "reclaimed_bytes": 0}
+        if policy.scratch_roots:
+            try:
+                scr_res = sweep_scratch(policy, store, apply=apply, max_entries=max_scratch_entries,
+                                        file_issues=file_issues, issues_path=issues_path, machine=host)
+            except (OSError, FsOpError, SafetyRefusal, LeaseError) as exc:
+                step_errors.append(f"scratch:{exc}")
+            finish("scratch")
+        tmp_before = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
+        tmp_res: dict[str, Any] = {"reaped_count": 0, "reaped_bytes": 0, "rescued_count": 0, "rescued_bytes": 0,
+                                   "held_count": 0, "held_bytes": 0}
+        if policy.tmp_roots:
+            try:
+                tmp_res = sweep_tmp(policy, store, apply=apply)
+            except (OSError, FsOpError) as exc:
+                step_errors.append(f"tmp:{exc}")
+            finish("tmp")
+        tmp_after = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
+        git_res: dict[str, Any] = {"removed_count": 0, "reclaimed_bytes": 0, "removed": [], "held": []}
+        try:
+            git_res = prune_git_garbage(policy, store, min_age_hours=git_garbage_age_hours, dry_run=dry_run)
+        except (OSError, FsOpError) as exc:
+            step_errors.append(f"git-garbage:{exc}")
+        finish("git")
+        dd_res: dict[str, Any] = {"groups": [], "deduped_bytes": 0, "candidate_bytes": 0}
+        # A full comparison is optional and can run for 15 minutes. Keep the cheaper tiers available
+        # when pressure is high. Defer only this pass, without treating skipped bytes as savings.
+        deferred: list[str] = []
+        if apply and policy.dedupe_groups and dedupe_budget_s > 0:
+            mem = collect_memory()
+            deferred = memory_pressure_reasons(mem)
+            if mem.get("mem_avail_bytes") is None:
+                deferred.append("ram-unknown")
+        if policy.dedupe_groups and dedupe_budget_s > 0 and not deferred:
+            try:
+                dd_res = dedupe_policy_groups(policy, apply=apply, budget_s=dedupe_budget_s)
+            except OSError as exc:
+                step_errors.append(f"dedupe:{exc}")
+        finish("dedupe")
+        native_res = run_native_prunes(policy, dry_run=dry_run) if escalated else []
 
+        finish("native")
         cutoff_ns = int((time.time() - min_idle_hours * 3600.0) * 1e9)
         wts = discover_worktrees(policy.worktree_roots)
         hibernated: list[dict[str, Any]] = []
         hib_skipped: list[dict[str, str]] = []
+        hib_skip_reasons: dict[str, int] = {}
         hib_bytes_total = 0
+
+        def _hib_skip(key: str, entry: dict[str, str] | None = None) -> None:
+            hib_skip_reasons[key] = hib_skip_reasons.get(key, 0) + 1
+            if entry is not None:
+                hib_skipped.append(entry)
 
         for wt in wts:
             if len(hibernated) >= max_lanes_per_run:
+                _hib_skip("lane-cap")
                 break
             if policy.classify(wt)[0] == "L0":
+                _hib_skip("L0")
                 continue
             if not _has_allowlisted_build_dir(wt, policy.hibernation_dirs, max_depth=4):
+                _hib_skip("no-build-dir")
                 continue
-            newest_ns = _worktree_newest_activity_ns(wt, policy, cutoff_ns)
-            if newest_ns is None or newest_ns > cutoff_ns:
+            newest_ns, source = _worktree_newest_activity(wt, policy, cutoff_ns)
+            if newest_ns is None:
+                _hib_skip("not-git")
                 continue
+            if newest_ns > cutoff_ns:
+                _hib_skip(f"active:{source}", {"path": wt, "reason": "recent-activity", "activity_source": source})
+                continue
+            # The mutator already inventories candidates before fencing and checks them again under the fence.
+            # Apply the minimum inside those two passes instead of adding a third full preview.
             try:
-                dry = hibernate_worktree(wt, policy, store, dry_run=True)
+                res = hibernate_worktree(wt, policy, store, tenant=_infer_tenant_label(wt),
+                                         dry_run=dry_run, min_bytes=min_hib_bytes)
             except (SafetyRefusal, LeaseError, OSError) as exc:
-                hib_skipped.append({"path": wt, "reason": str(exc)})
+                _hib_skip("refused", {"path": wt, "reason": str(exc), "activity_source": source})
                 continue
-            if dry["reclaimed_bytes"] < min_hib_bytes:
+            if not res["shed_dirs"]:
+                _hib_skip("below-minimum" if res.get("below_minimum") else "nothing-to-shed")
                 continue
-            tenant = _infer_tenant_label(wt)
-            if dry_run:
-                hibernated.append(
-                    {
-                        "path": wt,
-                        "tenant": tenant,
-                        "reclaimed_bytes": dry["reclaimed_bytes"],
-                        "dir_count": len(dry["shed_dirs"]),
-                    }
-                )
-                hib_bytes_total += dry["reclaimed_bytes"]
-            else:
-                try:
-                    res = hibernate_worktree(wt, policy, store, tenant=tenant, dry_run=False)
-                    hibernated.append(
-                        {
-                            "path": wt,
-                            "tenant": tenant,
-                            "reclaimed_bytes": res["reclaimed_bytes"],
-                            "dir_count": len(res["shed_dirs"]),
-                            "receipt_id": res.get("receipt_id"),
-                        }
-                    )
-                    hib_bytes_total += res["reclaimed_bytes"]
-                except (SafetyRefusal, LeaseError, FsOpError, OSError) as exc:
-                    hib_skipped.append({"path": wt, "reason": str(exc)})
+            lane = {"path": wt, "reclaimed_bytes": res["reclaimed_bytes"], "dir_count": len(res["shed_dirs"]),
+                    "activity_source": source}
+            if apply:
+                lane["receipt_id"] = res["receipt_id"]
+            hibernated.append(lane)
+            hib_bytes_total += res["reclaimed_bytes"]
 
+        finish("worktrees")
+        l2q_res: dict[str, Any] = {"enabled": False, "quarantined": [], "skipped": [], "reasons": {}}
+        if policy.l2_quarantine_idle_days > 0:
+            try:
+                l2q_res = _l2_quarantine_stage(policy, store, wts, apply, max_l2_quarantine_per_run)
+            except (OSError, FsOpError) as exc:
+                step_errors.append(f"l2-quarantine:{exc}")
+            finish("l2_quarantine")
         now = int(time.time())
+        from disk_os.tiering import automatic
+        offloads = automatic(policy, store, apply)
         purged_ops: list[dict[str, Any]] = []
+        prune_common: set[str] = set()
         for intent in store.list_intents(state="QUARANTINED"):
             purge_after = int(intent.get("payload", {}).get("purge_after", 0))
             if purge_after <= 0 or now < purge_after:
@@ -642,19 +960,33 @@ def run_autopilot(
                 purged_ops.append({"op_id": intent["op_id"], "path": intent["src_path"], "dry_run": True})
             else:
                 try:
-                    pres = purge_quarantine(intent["op_id"], store, policy=policy)
+                    pres = purge_quarantine(intent["op_id"], store, policy=policy, in_window=True)
                     purged_ops.append(pres)
-                except (SafetyRefusal, LeaseError, FsOpError, OSError) as exc:
+                except (ArchiveError, SafetyRefusal, LeaseError, FsOpError, OSError, ValueError) as exc:
                     hib_skipped.append({"path": intent["src_path"], "reason": f"purge-refused:{exc}"})
+                    continue
+                payload = intent.get("payload", {})
+                if payload.get("worktree_common_dir"):
+                    release_worktree_lock(payload)
+                    prune_common.add(str(payload["worktree_common_dir"]))
+        # Drop the purged lanes' admin dirs. Scoped to each common dir; lanes still in quarantine stay locked.
+        pruned_common: list[dict[str, Any]] = []
+        for common in sorted(prune_common):
+            rc, _out, err = git_run(None, ["--git-dir", common, "worktree", "prune", "--expire=now"], timeout=60.0)
+            pruned_common.append({"common_dir": common, "rc": rc})
+            if rc != 0:
+                step_errors.append(f"worktree-prune:{err.strip()[:120]}")
 
+        finish("purge")
         # P2-7: Wrap audit & issue filing so telemetry is ALWAYS recorded even if audit hits an error.
         audit: dict[str, Any] = {"findings": [], "finding_count": 0, "estimated_reclaim_bytes": 0}
         opened_issues: list[str] = []
         resolved_issues: list[str] = []
         audit_error: str | None = None
         try:
-            audit = optimize_audit(policy)
-            if file_issues:
+            # The audit frees nothing and has taken ten minutes: the daily cycle does it, an emergency one does not.
+            audit = audit if escalated else optimize_audit(policy)
+            if file_issues and not escalated:
                 active_fps: set[str] = set()
                 for f in audit["findings"]:
                     if f["severity"] in ("CRITICAL", "WARN"):
@@ -676,14 +1008,36 @@ def run_autopilot(
             audit_error = str(exc)
 
         health_after = detect_engine("/").fs_health("/")
-        total_reclaimed = l1_res["reclaimed_bytes"] + eph_res["reclaimed_bytes"] + hib_bytes_total
+        finish("audit", health_after.df_free_bytes if apply else None)
+        # Dedupe is reported as logical bytes (an upper bound: a target may already share blocks elsewhere);
+        # the df delta below is the only measure of what came back.
+        dd_bytes = dd_res["deduped_bytes"] if apply else dd_res["candidate_bytes"]
+        total_reclaimed = (
+            sum(p.get("logical_bytes", 0) for p in purged_ops)
+            + l1_res["reclaimed_bytes"] + eph_res["reclaimed_bytes"] + hib_bytes_total + git_res["reclaimed_bytes"]
+            + int(scr_res.get("reclaimed_bytes", 0)) + int(tmp_res.get("reaped_bytes", 0))
+        )
         summary = {
             "ts": int(time.time()),
             "machine": host,
             "mode": "apply" if apply else "dry-run",
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "trigger": trigger,
+            "escalated": escalated,
+            "git_garbage_count": git_res["removed_count"],
+            "git_garbage_reclaimed_bytes": git_res["reclaimed_bytes"],
+            "dedupe_bytes": dd_bytes,
+            "dedupe_deferred_for": deferred,
+            "dedupe_bytes_note": "logical upper bound; see df_free_after_bytes",
+            "step_errors": step_errors,
+            "native_prunes": [
+                {"cmd": " ".join(n["cmd"])[:80], "rc": n.get("rc"), "free_delta_bytes": n.get("free_delta_bytes", 0)}
+                for n in native_res
+            ],
+            "elapsed_ms": last_ms,
+            "phases": phases,
             "df_free_before_bytes": health_before.df_free_bytes,
             "df_free_after_bytes": health_after.df_free_bytes,
+            "net_free_bytes": health_after.df_free_bytes - health_before.df_free_bytes if apply else None,
             "reconciled_count": len(reconciled),
             "l1_pruned_count": l1_res["pruned_count"],
             "l1_reclaimed_bytes": l1_res["reclaimed_bytes"],
@@ -693,20 +1047,290 @@ def run_autopilot(
             "l1_5_hibernated_count": len(hibernated),
             "l1_5_reclaimed_bytes": hib_bytes_total,
             "l2_purged_count": len(purged_ops),
-            "total_reclaimed_bytes": total_reclaimed,
+            "l2_quarantined_count": len(l2q_res["quarantined"]),
+            "l2_quarantine_skip_reasons": l2q_res["reasons"],
+            "worktree_prunes": len(pruned_common),
+            "hib_skip_reasons": hib_skip_reasons,
+            "scratch_reaped_count": scr_res["reaped_count"],
+            "scratch_rescued_count": scr_res["rescued_count"],
+            "scratch_held_count": scr_res["held_count"],
+            "scratch_reclaimed_bytes": scr_res["reclaimed_bytes"],
+            "tmp_reaped_count": tmp_res["reaped_count"],
+            "tmp_reaped_bytes": tmp_res["reaped_bytes"],
+            "tmp_rescued_count": tmp_res["rescued_count"],
+            "tmp_rescued_bytes": tmp_res["rescued_bytes"],
+            "tmp_held_count": tmp_res["held_count"],
+            "tmp_held_bytes": tmp_res["held_bytes"],
+            "tmpfs_used_pct_before": tmp_before,
+            "tmpfs_used_pct_after": tmp_after,
+            "total_reclaimed_bytes": total_reclaimed,  # legacy field for file-size accounting only
+            "logical_bytes": total_reclaimed,
             "issues_active": opened_issues,
             "issues_auto_resolved": resolved_issues,
             "audit_error": audit_error,
         }
         if apply:
+            from disk_os.telemetry import disposition
+            # No per-extent exclusivity proof for these mixed cleanup stages. Credit zero
+            # exclusive bytes conservatively and keep the independently measured df window.
+            exclusive = sum(p.get("estimated_exclusive_bytes", 0) for p in purged_ops)
+            summary.update(disposition(policy.tenant, "autopilot", "/", total_reclaimed, exclusive,
+                                       summary["net_free_bytes"], store.db_path))
             record_autopilot_run(summary, runs_path=runs_path)
 
         return {
             "summary": summary,
             "l1": l1_res,
             "l1_sessions": eph_res,
+            "git_garbage": git_res,
+            "dedupe": dd_res,
+            "native_prunes": native_res,
             "l1_5_hibernated": hibernated,
             "l1_5_skipped": hib_skipped[:40],
             "l2_purged": purged_ops,
+            "offloads": offloads,
+            "l2_quarantine": l2q_res,
+            "worktree_prunes": pruned_common,
+            "scratch": scr_res,
+            "tmp": tmp_res,
             "optimize_audit": audit,
         }
+
+
+GUARD_STAMP = "guard-last-escalation"
+TMP_GUARD_STAMP = "guard-last-tmp-sweep"
+FINISHED_STAMP = "guard-last-finished-copies"
+ALARM_STAMP = "guard-alarm-told"
+ALARM_CLEARS_ABOVE = 5 * 1024**3
+
+
+def _guard_tmpfs(
+    policy: Policy, store: LeaseStore, apply: bool, cooldown_min: float, healths: list[dict[str, Any]] | None = None
+) -> dict[str, Any] | None:
+    """INV-25: a tmpfs root at or above `tmp_pressure_pct` gets a tmp-only sweep with lowered gates, under its own
+    cooldown (independent of the disk-floor cooldown). Persistent roots are never pressure-swept."""
+    if not policy.tmp_roots:
+        return None
+    healths = tmpfs_roots_health(policy) if healths is None else healths
+    hot = [h for h in healths if h.get("used_pct") is not None and h["used_pct"] >= policy.tmp_pressure_pct]
+    out: dict[str, Any] = {"threshold_pct": policy.tmp_pressure_pct, "used_pct": max_used_pct(healths),
+                           "hot": [h["path"] for h in hot]}
+    if not hot:
+        out["action"] = "none"
+        return out
+    stamp = os.path.join(os.path.dirname(store.db_path), TMP_GUARD_STAMP)
+    try:
+        last = os.lstat(stamp).st_mtime
+    except OSError:
+        last = 0.0
+    if apply and time.time() - last < cooldown_min * 60.0:
+        out["action"] = "tmp-cooldown"
+        out["cooldown_left_s"] = int(cooldown_min * 60.0 - (time.time() - last))
+        return out
+    with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+        res = sweep_tmp(policy, store, apply=apply, pressure=True)
+    if apply:
+        with open(stamp, "w", encoding="utf-8") as fh:
+            fh.write(str(int(time.time())))
+    out["action"] = "tmp-pressure-sweep"
+    out["sweep"] = {k: res[k] for k in ("reaped_count", "reaped_bytes", "rescued_count", "rescued_bytes", "held_count",
+                                        "held_bytes", "tmpfs_used_pct_before", "tmpfs_used_pct_after")}
+    return out
+
+
+
+
+ESCALATED_CACHE_H, ESCALATED_IDLE_H = 4.0, 12.0
+LOW_SPACE = {"apfs": "kernel:apfs-low-free-space", "btrfs": "kernel:btrfs-low-unallocated"}
+
+
+def holders_in_words(index_db_path: str, policy: Policy, store: LeaseStore) -> str:
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{index_db_path}?mode=ro", uri=True, timeout=2.0)) as conn:
+            return in_words(holders(conn, policy, store))
+    except sqlite3.Error as exc:
+        return f"Who holds the disk is unknown: {exc}."
+
+
+def _due(store: LeaseStore, name: str, every_s: float) -> bool:
+    """True once in `every_s`, and the time starts again at each True."""
+    stamp = os.path.join(os.path.dirname(store.db_path), name)
+    with contextlib.suppress(OSError):
+        if time.time() - os.lstat(stamp).st_mtime < every_s:
+            return False
+    with open(stamp, "w", encoding="utf-8") as fh:
+        fh.write(str(int(time.time())))
+    return True
+
+
+def sweep_finished(policy: Policy, store: LeaseStore, apply: bool, issues_path: str | None = None) -> dict[str, Any]:
+    """`finished.sweep`, and an issue when it could not even look: a clean-up that stopped working must not be silent."""
+    out = finished.sweep(policy, store, apply)
+    if out.get("error"):
+        out["issue"] = open_or_bump_issue(
+            title="Finished working copies are not being removed", severity="HIGH", category="capacity",
+            detail=out["error"], fingerprint="finished:blind", opened_by="autopilot", local_path=issues_path,
+            recommended_fix="Run `siso-disk finished` and read its error.",
+        ).get("id")
+    elif apply:
+        auto_resolve_cleared_fingerprints(set(), ("finished:",), issues_path)
+    return out
+
+
+def report_big_folders(index_db_path: str, policy: Policy, store: LeaseStore, issues_path: str | None = None) -> list[dict[str, Any]]:
+    """One issue for each folder over its limit and each big one without an owner or a limit. It closes when put right."""
+    with contextlib.closing(sqlite3.connect(f"file:{index_db_path}?mode=ro", uri=True, timeout=2.0)) as conn:
+        found = too_big(conn, policy, store)
+    open_now = set()
+    for row in found:
+        size, limit = row["bytes"] / 1024**3, row["limit_gib"]
+        open_now.add(f"folder:{row['path']}")
+        open_or_bump_issue(
+            title=(f"{row['path']} is over its limit of {limit:g} GiB" if limit is not None
+                   else f"{row['path']} is big and has no {'limit' if row['owner'] else 'owner'}"),
+            severity="WARN", category="capacity", fingerprint=f"folder:{row['path']}", opened_by="autopilot",
+            detail=f"It holds {size:.1f} GiB. Owner: {row['owner'] or 'nobody on record'}.", local_path=issues_path,
+            recommended_fix=("The owner makes it smaller or agrees a new limit." if limit is not None
+                             else "Name one in the policy's `owners`, with a `limit_gib`."),
+        )
+    auto_resolve_cleared_fingerprints(open_now, ("folder:",), issues_path)
+    return found
+
+
+def sound_alarm(policy: Policy, store: LeaseStore, free: int, words: str) -> str | None:
+    """Tell the policy's `alarm` command once when free space is under the line, and again only after it recovered."""
+    if not policy.alarm:
+        return None
+    told = os.path.join(os.path.dirname(store.db_path), ALARM_STAMP)
+    line = float(policy.alarm["below_gib"]) * 1024**3
+    if free >= line:
+        if free >= line + ALARM_CLEARS_ABOVE:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(told)
+        return None
+    if os.path.lexists(told):
+        return "told-already"
+    text = (f"Low disk on {socket.gethostname()}: {free / 1024**3:.1f} GiB free, below the alarm at "
+            f"{policy.alarm['below_gib']:g} GiB, after everything Disk OS may clean by itself. {words}")
+    command = [os.path.expanduser(part) for part in policy.alarm["command"]]
+    try:
+        done = subprocess.run(command, input=text, text=True, capture_output=True, timeout=120, check=False)
+        failed = f"exit {done.returncode}: {done.stderr.strip()[:200]}" if done.returncode else ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        failed = str(exc)[:200]
+    if failed:  # no stamp, so the next run tries again
+        return f"not-sent: {failed}"
+    with open(told, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return "sent"
+
+
+def run_guard(
+    policy: Policy,
+    store: LeaseStore,
+    floor_gib: float = 30.0,
+    apply: bool = False,
+    cooldown_hours: float = 3.0,
+    issues_path: str | None = None,
+    runs_path: str | None = None,
+    free_bytes: int | None = None,
+    tmp_cooldown_min: float = 15.0,
+    index_db_path: str | None = None,
+) -> dict[str, Any]:
+    """Cheap 15-minute floor check (iss_4d67cdf96f). Below the floor it runs an escalated autopilot cycle:
+    6h-old caches, 24h-idle lanes and session scratch, 6h-old git garbage, a longer dedupe budget and the
+    policy's native prunes. A cooldown stops a machine that stays below the floor from churning every hour;
+    if a cycle leaves it below the floor, one deduped issue names the gap. When the last cycle freed next to
+    nothing and nothing new has become old enough to touch, the cycle is skipped, and the low-space issue says who
+    holds the disk instead.
+
+    First of all, whatever the floor says, finished working copies go (INV-33), once an hour.
+
+    Independently, a tmpfs `tmp_roots` entry at or above `tmp_pressure_pct` triggers a tmp-only sweep with
+    lowered age gates under its own 15-minute cooldown (INV-25).
+    """
+    health = detect_engine("/").fs_health("/")
+    free = health.df_free_bytes if free_bytes is None else free_bytes
+    floor_b = int(floor_gib * 1024**3)
+    out: dict[str, Any] = {"free_bytes": free, "floor_bytes": floor_b, "below_floor": free < floor_b}
+    if policy.finished_copies and (not apply or _due(store, FINISHED_STAMP, 3600.0)):
+        with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            out["finished"] = sweep_finished(policy, store, apply, issues_path)
+        if apply and out["finished"].get("stopped"):  # there is more to do: the next guard goes on instead of waiting
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(os.path.dirname(store.db_path), FINISHED_STAMP))
+        if free_bytes is None:
+            free = detect_engine("/").fs_health("/").df_free_bytes
+            out.update(free_bytes=free, below_floor=free < floor_b)
+    browser_out = reap_orphaned_headless_browsers(store=store, min_age_s=600, dry_run=not apply)
+    if browser_out["detected_count"] > 0:
+        out["orphaned_browsers"] = browser_out
+    tmp_out = _guard_tmpfs(policy, store, apply, tmp_cooldown_min)
+    if tmp_out is not None:
+        out["tmp"] = tmp_out
+    if free >= floor_b:
+        out["action"] = "none"
+        return out
+    stamp = os.path.join(os.path.dirname(store.db_path), GUARD_STAMP)
+    try:
+        last = os.lstat(stamp).st_mtime
+    except OSError:
+        last = 0.0
+    if apply and time.time() - last < cooldown_hours * 3600.0:
+        out["action"] = "cooldown"
+        out["cooldown_left_s"] = int(cooldown_hours * 3600.0 - (time.time() - last))
+        return out
+    held = holders_in_words(index_db_path, policy, store) if index_db_path else ""
+    why = index_db_path and nothing_to_free(
+        index_db_path, policy, _read_jsonl(runs_path or default_runs_log_path()), ESCALATED_CACHE_H, ESCALATED_IDLE_H,
+        bool(memory_pressure_reasons(collect_memory())))
+    if why:
+        out.update(action="nothing-to-free", why=why, holders=held)
+        if apply:
+            out["issue"] = open_or_bump_issue(
+                title=f"Free space low ({free / 1024**3:.1f} GiB), and a clean-up would free nothing",
+                severity="HIGH", category="kernel", fingerprint=LOW_SPACE.get(health.engine, "kernel:low-free-space"),
+                detail=f"{free / 1024**3:.1f} GiB free, floor {floor_gib:.0f}. {why} {held}",
+                recommended_fix="Ask the owners above what can go. Disk OS may not touch the rest.",
+                opened_by="autopilot", local_path=issues_path,
+            ).get("id")
+        return out
+    res = run_autopilot(
+        policy,
+        store,
+        apply=apply,
+        min_idle_hours=ESCALATED_IDLE_H,
+        min_hib_bytes=25 * 1024 * 1024,
+        cache_age_hours=ESCALATED_CACHE_H,
+        max_lanes_per_run=50,
+        git_garbage_age_hours=6.0,
+        dedupe_budget_s=900.0,
+        escalated=True,
+        trigger="guard-below-floor",
+        max_l2_quarantine_per_run=25,
+        issues_path=issues_path,
+        runs_path=runs_path,
+    )
+    if apply:  # cooldown starts only once a cycle has really run
+        with open(stamp, "w", encoding="utf-8") as fh:
+            fh.write(str(int(time.time())))
+    out["action"] = "escalated-autopilot"
+    out["autopilot"] = res["summary"]
+    after = res["summary"]["df_free_after_bytes"]
+    if apply and after < floor_b:
+        deferred = res["summary"].get("dedupe_deferred_for")
+        iss = open_or_bump_issue(
+            title=f"Still below the {floor_gib:.0f} GiB floor after an escalated cycle ({after / 1024**3:.1f} GiB free)",
+            severity="HIGH",
+            category="capacity",
+            detail=f"Free space is {(floor_b - after) / 1024**3:.2f} GiB below the floor. " +
+            ("Dedupe deferred for RAM pressure or incomplete readings. " if deferred else "Review the applied run and growth. ")
+            + held,
+            fingerprint="guard:below-floor-after-escalation",
+            recommended_fix=("Check `siso-disk pressure` and retry on the next cycle." if deferred
+                             else "Check `siso-disk blame` and measure shared regions with `siso-disk unique`."),
+            opened_by="guard",
+            local_path=issues_path,
+        )
+        out["issue"] = iss.get("id")
+    return out

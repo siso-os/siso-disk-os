@@ -28,6 +28,13 @@ DEFAULT_HIBERNATION_DIRS = (
     "__pycache__",
 )
 
+# v2.9 scratch lifecycle (INV-24): top-level scratch children never touched by name.
+DEFAULT_SCRATCH_KEEP = ("estate-index", "siso-verify.*", "siso-backup-lanes.*", "*rescue*")
+DEFAULT_TMP_PRESSURE_PCT = 85.0
+DEFAULT_SCRATCH_IDLE_DAYS = 7.0
+DEFAULT_RESCUE_MAX_MIB = 200
+TMP_CLASS_NAMES = ("cache", "spool", "ephemeral_harness", "fixture")
+
 
 def _expand(path: str) -> str:
     expanded = os.path.normpath(os.path.expanduser(path))
@@ -52,7 +59,54 @@ class Policy:
     # Globs matching dirs whose children are single agent sessions (see disk_os/ephemeral.py).
     ephemeral_roots: tuple[str, ...] = field(default_factory=tuple)
     hibernation_dirs: tuple[str, ...] = DEFAULT_HIBERNATION_DIRS
+    # Sibling-lane groups whose dependency trees are deduped into shared clones (disk_os/dedupe.py, INV-16):
+    # [{"name": str, "members": [glob, ...], "dirs": ["node_modules", ...]}]. L0 members are read-only sources.
+    dedupe_groups: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    # Roots searched for git repos whose `.git/objects` hold abandoned tmp_pack/tmp_idx/tmp_obj garbage (INV-17).
+    git_garbage_roots: tuple[str, ...] = field(default_factory=tuple)
+    # L0 repos whose shared object store may still be swept of git's own temp garbage. Explicit per repo: the
+    # object store of a repo with linked worktrees is written by every lane's fetch; its checkout stays L0.
+    git_garbage_l0_ok: tuple[str, ...] = field(default_factory=tuple)
+    # Tool-native prune commands run only below the free-space floor, e.g. ["brew", "cleanup", "--prune=30"].
+    native_prunes: tuple[tuple[str, ...], ...] = field(default_factory=tuple)
+    # v2.9 (INV-25): roots whose top-level children the tmp watcher may sweep (empty = never sweep).
+    tmp_roots: tuple[str, ...] = field(default_factory=tuple)
+    # {"cache": [glob, ...], "spool": [glob, ...], "fixture": [prefix, ...]}; unknown entries are held.
+    tmp_classes: tuple[tuple[str, tuple[str, ...]], ...] = field(default_factory=tuple)
+    tmp_pressure_pct: float = DEFAULT_TMP_PRESSURE_PCT
+    # Optional house for /tmp rescues; defaults to the house of the first rescue object store (INV-06).
+    tmp_rescue_house: str | None = None
+    # v2.9 (INV-24): scratch_roots children kept by name, idle gate and rescue pack cap.
+    scratch_keep: tuple[str, ...] = DEFAULT_SCRATCH_KEEP
+    scratch_idle_days: float = DEFAULT_SCRATCH_IDLE_DAYS
+    # Git repos whose object stores prove a /tmp blob is already saved (`git cat-file --batch-check`).
+    rescue_object_stores: tuple[str, ...] = field(default_factory=tuple)
+    rescue_max_mib: int = DEFAULT_RESCUE_MAX_MIB
+    # 0 disables the autopilot l2_quarantine stage (INV-26 activity, live ls-remote proof).
+    l2_quarantine_idle_days: float = 0.0
+    # Children of these roots holding a real `.git` dir are primary clones: L0.
+    primary_repo_roots: tuple[str, ...] = field(default_factory=tuple)
+    tenant: str = "default"
+    # Who to ask about a folder: {"~/path": "name"}. The deepest entry wins. Names belong here, never in code.
+    owners: tuple[tuple[str, str], ...] = ()
+    # The most each of those folders may hold, in GiB, where its owner agreed to one.
+    limits: tuple[tuple[str, float], ...] = ()
+    # When a working copy whose commit is on its remote goes by itself. Empty: never.
+    finished_copies: dict[str, Any] = field(default_factory=dict)
+    # Who is told, once, when free space falls below a line: {"below_gib": 25, "command": [...]}. The text is on stdin.
+    alarm: dict[str, Any] = field(default_factory=dict)
+    # Processors that heavy jobs share (disk_os/gate.py). Fewer than the machine has when something else always needs some.
+    job_cores: float | None = None
+    profile: str = ""
+    directory_contracts: tuple[dict[str, Any], ...] = ()
+    cold_tiers: dict[str, Any] = field(default_factory=dict)
     policy_source: str = "builtin-default"
+
+    def tmp_class_patterns(self, name: str) -> tuple[str, ...]:
+        for key, pats in self.tmp_classes:
+            if key == name:
+                return pats
+        return ()
 
     @classmethod
     def load(cls, explicit_path: str | None = None) -> Policy:
@@ -103,7 +157,82 @@ class Policy:
             if isinstance(hib, list) and hib
             else DEFAULT_HIBERNATION_DIRS
         )
+        groups: list[dict[str, Any]] = []
+        for grp in raw.get("dedupe_groups") or []:
+            if not isinstance(grp, dict):
+                continue
+            members = [os.path.expanduser(str(m)) for m in grp.get("members", []) if isinstance(m, str) and m.strip()]
+            dirs = [str(d) for d in grp.get("dirs", ["node_modules"]) if isinstance(d, str) and d and "/" not in d]
+            if members and dirs:
+                groups.append({"name": str(grp.get("name", "group")), "members": members, "dirs": dirs})
+        prunes: list[tuple[str, ...]] = []
+        for cmd in raw.get("native_prunes") or []:
+            if isinstance(cmd, list) and cmd and all(isinstance(c, str) and c for c in cmd):
+                prunes.append(tuple(os.path.expanduser(c) for c in cmd))
+
+        def _num(key: str, default: float, lo: float, hi: float) -> float:
+            val = raw.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return default
+            return float(val) if lo <= float(val) <= hi else default
+
+        def _strs(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+            vals = raw.get(key)
+            if not isinstance(vals, list):
+                return default
+            return tuple(str(v) for v in vals if isinstance(v, str) and v.strip())
+
+        classes: list[tuple[str, tuple[str, ...]]] = []
+        raw_classes = raw.get("tmp_classes")
+        if isinstance(raw_classes, dict):
+            for cname in TMP_CLASS_NAMES:
+                pats = raw_classes.get(cname)
+                if isinstance(pats, list):
+                    clean = tuple(str(p) for p in pats if isinstance(p, str) and p.strip() and "/" not in p)
+                    if clean:
+                        classes.append((cname, clean))
+        contracts = raw.get("directory_contracts", [])
+        if not isinstance(contracts, list) or not all(isinstance(c, dict) for c in contracts):
+            raise ValueError("directory_contracts must be an array of objects")
+        owners = raw.get("owners") or {}
+        finished = raw.get("finished_copies") or {}
+        if finished:
+            hours = [finished.get("landed_hours"), finished.get("pushed_hours", 1)]
+            if not all(type(h) in (int, float) and h > 0 for h in hours):
+                raise ValueError("finished_copies needs landed_hours, and hours are numbers above zero")
+        alarm = raw.get("alarm") or {}
+        if alarm and not (type(alarm.get("below_gib")) in (int, float) and isinstance(alarm.get("command"), list)
+                          and alarm["command"] and all(isinstance(part, str) for part in alarm["command"])):
+            raise ValueError("alarm needs below_gib and a command given as a list of words")
+        house = raw.get("tmp_rescue_house")
+        cores = raw.get("job_cores")
+        if cores is not None and (type(cores) not in (int, float) or not 0 < cores <= 1024):
+            raise ValueError("job_cores must be a number of processors")
         return cls(
+            tenant=raw.get("tenant", "default"),
+            job_cores=cores,
+            profile=raw.get("profile", ""),
+            directory_contracts=tuple(contracts),
+            owners=tuple((_expand(path), str(one["owner"] if isinstance(one, dict) else one)) for path, one in owners.items()),
+            limits=tuple((_expand(path), float(one["limit_gib"])) for path, one in owners.items()
+                         if isinstance(one, dict) and "limit_gib" in one),
+            finished_copies=finished,
+            alarm=alarm,
+            cold_tiers=raw.get("cold_tiers", {}),
+            tmp_roots=_paths("tmp_roots"),
+            tmp_classes=tuple(classes),
+            tmp_pressure_pct=_num("tmp_pressure_pct", DEFAULT_TMP_PRESSURE_PCT, 1.0, 100.0),
+            tmp_rescue_house=_expand(house) if isinstance(house, str) and house.strip() else None,
+            scratch_keep=_strs("scratch_keep", DEFAULT_SCRATCH_KEEP),
+            scratch_idle_days=_num("scratch_idle_days", DEFAULT_SCRATCH_IDLE_DAYS, 1.0, 3650.0),
+            rescue_object_stores=_paths("rescue_object_stores"),
+            rescue_max_mib=int(_num("rescue_max_mib", DEFAULT_RESCUE_MAX_MIB, 0, 1024 * 1024)),
+            l2_quarantine_idle_days=_num("l2_quarantine_idle_days", 0.0, 0.0, 3650.0),
+            primary_repo_roots=_paths("primary_repo_roots"),
+            dedupe_groups=tuple(groups),
+            git_garbage_roots=_paths("git_garbage_roots"),
+            git_garbage_l0_ok=_paths("git_garbage_l0_ok"),
+            native_prunes=tuple(prunes),
             scan_roots=_paths("scan_roots", (home,)),
             sacred_paths=sacred,
             cache_paths=_paths("cache_paths", (os.path.join(home, ".cache"),)),
@@ -129,6 +258,14 @@ class Policy:
         for name in DEFAULT_SACRED_BASENAMES:
             if name in parts and name.startswith("."):
                 return ("L0", f"sacred-segment:{name}")
+        # A real clone (`.git` directory, not a linked worktree file or a symlinked lane) directly under a
+        # primary repo root is a person's primary checkout: everything inside it is L0.
+        for prim in self.primary_repo_roots:
+            if norm.startswith(prim + os.sep):
+                child = os.path.join(prim, norm[len(prim) + 1 :].split(os.sep, 1)[0])
+                dot_git = os.path.join(child, ".git")
+                if not os.path.islink(child) and os.path.isdir(dot_git) and not os.path.islink(dot_git):
+                    return ("L0", "primary-clone")
 
         # Check declared disposable caches (L1).
         for cache in self.cache_paths:

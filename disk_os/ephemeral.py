@@ -8,7 +8,8 @@ directories whose children are single sessions. A session is reaped only when:
 - it is not L0 (INV-01 still wins: declare narrow sacred paths, not whole seat dirs),
 - no file outside dependency/build dirs changed for `min_idle_hours`,
 - no live process, lease or installed service references it (INV-10),
-- no git repo inside has uncommitted tracked changes, unpushed commits, or
+- no git repo inside has uncommitted tracked changes, untracked non-ignored files,
+  stash entries, unpushed commits (from any branch, tag or a detached HEAD), or
   commits with no remote at all,
 - no sensitive ignored file (.env*, .db, .sqlite, keys) sits inside (INV-02).
 
@@ -34,6 +35,8 @@ from disk_os.scanner import (
 )
 
 NOTES_DIRNAME = ".siso-notes"
+# Never a session: quarantine slots (a scratch root may also be an ephemeral root) and other tool dirs.
+RESERVED_CHILDREN = frozenset({NOTES_DIRNAME, ".siso-quarantine"})
 NOTE_MAX_BYTES = 1024 * 1024
 # Dirs whose mtimes reflect installs/builds, not a person's or agent's work.
 BULK_DIRS = frozenset(
@@ -55,20 +58,35 @@ def _git(repo: str, *args: str) -> str:
 
 
 def _repo_hold_reason(repo: str) -> str | None:
-    """None when every commit and tracked change in `repo` already lives on a remote."""
+    """None only when everything recoverable in `repo` already lives on a remote (INV-15).
+
+    Holds on: tracked changes, untracked non-ignored files, any stash, and commits reachable from HEAD (even
+    detached), any branch or any tag but from no remote-tracking ref.
+    """
     if _git(repo, "rev-parse", "--git-dir") == "\0error":
         return None  # broken or foreign .git: nothing recoverable through git
-    status = _git(repo, "status", "--porcelain", "--untracked-files=no")
+    status = _git(repo, "status", "--porcelain", "--untracked-files=normal")
     if status == "\0error":
         return "git-status-failed"
-    if status:
+    lines = [ln for ln in status.splitlines() if ln.strip()]
+    if any(not ln.startswith("??") for ln in lines):
         return "dirty-tracked-changes"
+    if lines:
+        return "untracked-files"
+    stash = _git(repo, "stash", "list")
+    if stash == "\0error":
+        return "git-stash-list-failed"
+    if stash:
+        return "stash-entries"
     has_head = _git(repo, "rev-parse", "--verify", "-q", "HEAD") not in ("", "\0error")
-    if not has_head:
+    has_refs = _git(repo, "for-each-ref", "--count=1", "refs/heads", "refs/tags") not in ("", "\0error")
+    if not has_head and not has_refs:
         return None
     if not _git(repo, "remote"):
         return "commits-without-remote"
-    unpushed = _git(repo, "log", "--branches", "--not", "--remotes", "--oneline", "-1")
+    # HEAD covers a detached checkout; --tags covers a local tag on a commit no remote has.
+    revs = ["HEAD"] if has_head else []
+    unpushed = _git(repo, "log", *revs, "--branches", "--tags", "--not", "--remotes", "--oneline", "-1")
     if unpushed == "\0error":
         return "git-log-failed"
     if unpushed:
@@ -147,16 +165,21 @@ def _keep_notes(session: str, notes: list[str]) -> str | None:
 
 def discover_sessions(policy: Policy) -> list[str]:
     sessions: list[str] = []
+    # INV-24 takes precedence over L1 ephemeral reaping: any container declared in `scratch_roots`
+    # gets rescue-pack + 72h quarantine + unbacked-HOLD instead of direct L1 deletion.
+    scratch_real = {os.path.realpath(r) for r in policy.scratch_roots}
     for pattern in policy.ephemeral_roots:
         for container in sorted(glob.glob(pattern)):
             if os.path.islink(container) or not os.path.isdir(container):
+                continue
+            if os.path.realpath(container) in scratch_real:
                 continue
             try:
                 entries = list(os.scandir(container))
             except OSError:
                 continue
             for entry in entries:
-                if entry.name == NOTES_DIRNAME or not entry.is_dir(follow_symlinks=False):
+                if entry.name in RESERVED_CHILDREN or not entry.is_dir(follow_symlinks=False):
                     continue
                 sessions.append(entry.path)
     return sessions

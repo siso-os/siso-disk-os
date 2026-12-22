@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import glob
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -14,9 +16,12 @@ from typing import Any
 
 from disk_os.btrfs import detect_engine
 from disk_os.policy import Policy
+from disk_os.sight import SpaceFell, survey
+from disk_os.tracker import auto_resolve_cleared_fingerprints, open_or_bump_issue
 from disk_os.traits import FsHealth
 
 SENSITIVE_IGNORED_SUFFIXES = (
+    ".env",  # also prod.env
     ".sqlite",
     ".sqlite3",
     ".db",
@@ -28,7 +33,7 @@ SENSITIVE_IGNORED_SUFFIXES = (
     ".kdbx",
     ".tfstate",
 )
-SENSITIVE_IGNORED_NAMES = frozenset({".env", ".envrc", ".dev.vars", ".npmrc", ".netrc"})
+SENSITIVE_IGNORED_NAMES = frozenset({".envrc", ".dev.vars", ".npmrc", ".netrc", "id_rsa", "id_ed25519", "credentials.json"})
 
 
 def default_state_db() -> str:
@@ -68,6 +73,16 @@ def init_db(db_path: str) -> sqlite3.Connection:
             truncated INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (snapshot_id, path)
         );
+        CREATE TABLE IF NOT EXISTS usage (
+            snapshot_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            path TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            files INTEGER NOT NULL,
+            written INTEGER NOT NULL DEFAULT 0,
+            read INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (snapshot_id, kind, path)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS worktrees (
             snapshot_id INTEGER NOT NULL,
             path TEXT NOT NULL,
@@ -108,10 +123,56 @@ def init_db(db_path: str) -> sqlite3.Connection:
         );
         """
     )
+    if "read" not in {row[1] for row in conn.execute("PRAGMA table_info(usage)")}:
+        for name in ("written", "read"):
+            conn.execute(f"ALTER TABLE usage ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
     cols = {row[1] for row in conn.execute("PRAGMA table_info(regions)")}
     if "truncated" not in cols:
         conn.execute("ALTER TABLE regions ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS regions_path_full ON regions(path, truncated, snapshot_id)")
     return conn
+
+
+KEEP_HOURLY_S = 14 * 86400
+
+
+def _thin(conn: sqlite3.Connection, now: int) -> None:
+    """Keep every snapshot for two weeks, and the last of each day before that."""
+    old = [row[0] for row in conn.execute(
+        "SELECT id FROM snapshots WHERE ts < ? AND id NOT IN (SELECT max(id) FROM snapshots GROUP BY ts / 86400)",
+        (now - KEEP_HOURLY_S,))]
+    for table, key in (("usage", "snapshot_id"), ("regions", "snapshot_id"), ("worktrees", "snapshot_id"),
+                       ("watched_dbs", "snapshot_id"), ("snapshots", "id")):
+        conn.executemany(f"DELETE FROM {table} WHERE {key}=?", [(one,) for one in old])
+
+
+TRUNC_LOWER_BOUND = 1  # walk hit its budget: the size is a lower bound
+TRUNC_CARRIED = 2  # walk hit its budget: the last complete size (<= 7 days old) was carried forward
+CARRY_FORWARD_MAX_AGE_S = 7 * 86400
+
+
+def carry_forward_truncated(
+    conn: sqlite3.Connection, regions_data: list[tuple[str, int, int, str, str, int]]
+) -> tuple[list[tuple[str, int, int, str, str, int]], int]:
+    """A walk that hit its budget is a lower bound (iss_8bc5204620: one folder showed 8.3 GiB of a real ~97).
+    Carry forward the last complete size (at most 7 days old) when it is larger and mark the row
+    truncated=2. Any non-zero truncated value keeps blame skipping it (INV-08); top prints >= or ~."""
+    fixed: list[tuple[str, int, int, str, str, int]] = []
+    carried = 0
+    since = int(time.time()) - CARRY_FORWARD_MAX_AGE_S
+    for path, size, count, level, reason, trunc in regions_data:
+        if trunc:
+            row = conn.execute(
+                "SELECT r.bytes, r.file_count FROM regions r JOIN snapshots s ON s.id = r.snapshot_id "
+                "WHERE r.path=? AND r.truncated=0 AND s.ts >= ? ORDER BY r.snapshot_id DESC LIMIT 1",
+                (path, since),
+            ).fetchone()
+            if row and int(row[0]) > size:
+                size, count = int(row[0]), max(count, int(row[1]))
+                trunc = TRUNC_CARRIED
+                carried += 1
+        fixed.append((path, size, count, level, reason, trunc))
+    return fixed, carried
 
 
 def _alloc_bytes(st: os.stat_result) -> int:
@@ -179,9 +240,10 @@ def discover_live_proc_paths() -> set[str]:
 
     # macOS / BSD (P0-1): use lsof cwd+txt to see active shells/editors/dev servers sitting inside worktrees.
     home = os.path.expanduser("~")
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     try:
         out = subprocess.check_output(
-            ["lsof", "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-Fn"],
+            [lsof, "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-Fn"],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=5.0,
@@ -199,30 +261,71 @@ def discover_live_proc_paths() -> set[str]:
     except (OSError, subprocess.SubprocessError):
         pass
 
-    # Supplement with running process command-line arguments.
+    # Supplement with running process command-line arguments, minus siso-disk's own call chain: the caller's
+    # `siso-disk quarantine <abs path>` argv (and the shell that ran it) named the path and refused every
+    # mutation by absolute path on macOS (iss_1e214ac3d2).
     try:
         out = subprocess.check_output(
-            ["ps", "-axo", "args="], text=True, stderr=subprocess.DEVNULL, timeout=5.0
+            ["ps", "-axo", "pid=,ppid=,args="], text=True, stderr=subprocess.DEVNULL, timeout=5.0
         )
-        for m in _ABS_PATH_RE.finditer(out):
-            p = m.group(1).rstrip("\"',;)>")
-            if p.startswith(home + os.sep) or p.startswith("/Users/"):
-                live.add(p)
-                if os.path.exists(p):
-                    try:
-                        live.add(os.path.realpath(p))
-                    except OSError:
-                        pass
+        live.update(_darwin_argv_paths(out, home))
     except (OSError, subprocess.SubprocessError):
         pass
     return live
 
 
+def _self_chain_pids(ppid_of: dict[int, int], args_of: dict[int, str] | None = None,
+                     start: int | None = None) -> set[int]:
+    """This process plus the ancestors that are part of the siso-disk invocation itself (their argv names
+    siso-disk, e.g. `sh -c "siso-disk quarantine /x"`). Other ancestors (`make -C /lane ...`) still count."""
+    chain: set[int] = set()
+    pid = os.getpid() if start is None else start
+    seen: set[int] = set()
+    first = True
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        if first or (args_of is not None and "siso-disk" in args_of.get(pid, "")):
+            chain.add(pid)
+        first = False
+        pid = ppid_of.get(pid, 0)
+    return chain
+
+
+def _darwin_argv_paths(ps_out: str, home: str, self_pids: set[int] | None = None) -> set[str]:
+    """Absolute home paths named in `ps -axo pid=,ppid=,args=` output, excluding our own call chain."""
+    rows: list[tuple[int, int, str]] = []
+    for line in ps_out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            rows.append((int(parts[0]), int(parts[1]), parts[2]))
+        except ValueError:
+            continue
+    if self_pids is None:
+        self_pids = _self_chain_pids({pid: ppid for pid, ppid, _ in rows}, {pid: a for pid, _, a in rows})
+    found: set[str] = set()
+    for pid, _ppid, args in rows:
+        if pid in self_pids:
+            continue
+        for m in _ABS_PATH_RE.finditer(args):
+            p = m.group(1).rstrip("\"',;)>")
+            if p.startswith(home + os.sep) or p.startswith("/Users/"):
+                found.add(p)
+                if os.path.exists(p):
+                    try:
+                        found.add(os.path.realpath(p))
+                    except OSError:
+                        pass
+    return found
+
+
 _ABS_PATH_RE = re.compile(r"(/[A-Za-z0-9._@+/%~-]+)")
 
 
-def discover_service_referenced_paths(home_dir: str | None = None) -> set[str]:
-    """Read-only scan of systemd units/drop-ins (Linux) and LaunchAgents/Daemons (macOS)."""
+def discover_service_referenced_paths(home_dir: str | None = None, strict: bool = False) -> set[str]:
+    """Read-only scan of systemd units/drop-ins (Linux) and LaunchAgents/Daemons (macOS). `strict`: a file it may not
+    read raises, because what it names is then unknown."""
     home = os.path.expanduser(home_dir or "~")
     refs: set[str] = set()
     candidates: list[str] = []
@@ -238,7 +341,9 @@ def discover_service_referenced_paths(home_dir: str | None = None) -> set[str]:
         try:
             with open(unit_path, "r", encoding="utf-8", errors="ignore") as fh:
                 raw = fh.read(262144)
-        except OSError:
+        except OSError as exc:
+            if strict and not isinstance(exc, FileNotFoundError):
+                raise
             continue
         expanded = raw.replace("%h", home).replace("$HOME", home)
         for m in _ABS_PATH_RE.finditer(expanded):
@@ -575,6 +680,8 @@ def run_scan(
     scan_worktrees: bool = True,
     fast: bool = False,
     use_cache: bool = True,
+    whole: bool = False,
+    lines: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     """Run a bounded read-only scan and persist a snapshot to index.sqlite.
 
@@ -582,6 +689,9 @@ def run_scan(
     SQLite DBs, and top-level regions with a tight budget while carrying forward
     worktree metadata from the previous snapshot. Full scans use `worktree_cache`
     keyed by (root, .git/index, HEAD) mtimes so unchanged lanes spawn zero git procs.
+
+    `whole=True` measures the whole disk in one pass where the machine can (`disk_os.sight`), and the regions with it:
+    no region is cut short, and each shared byte is counted once. Elsewhere it changes nothing.
     """
     db_path = db_path or default_state_db()
     health: FsHealth = detect_engine("/").fs_health("/")
@@ -607,13 +717,16 @@ def run_scan(
             region_targets.append(extra)
     region_targets = sorted(set(os.path.normpath(p) for p in region_targets))
 
+    seen = survey(named=region_targets, lines=lines) if whole else None
     regions_data: list[tuple[str, int, int, str, str, int]] = []
     for target in region_targets:
-        sz, cnt, trunc = _bounded_tree_size(target, time.monotonic() + budget_per_region_s)
+        size = seen["whole"].get(os.path.realpath(target)) if seen else None
+        sz, cnt, trunc = (*size[:2], False) if size else _bounded_tree_size(target, time.monotonic() + budget_per_region_s)
         lvl, reason = policy.classify(target)
         regions_data.append((target, sz, cnt, lvl, reason, 1 if trunc else 0))
 
     conn = init_db(db_path)
+    regions_data, carried_forward = carry_forward_truncated(conn, regions_data)
     wt_reports: list[WorktreeReport] = []
     cache_hits = 0
     cache_misses = 0
@@ -786,6 +899,10 @@ def run_scan(
                     "INSERT OR REPLACE INTO worktree_cache VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     cache_updates,
                 )
+            if seen:
+                conn.executemany("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                 [(snap_id, *row) for row in seen["rows"]])
+            _thin(conn, now)
             conn.executemany(
                 "INSERT INTO watched_dbs VALUES (?, ?, ?, ?, ?, ?)",
                 [
@@ -810,11 +927,55 @@ def run_scan(
         "db_path": db_path,
         "health": health.to_dict(),
         "regions_indexed": len(regions_data),
+        "regions_truncated": sum(1 for r in regions_data if r[5]),
+        "regions_carried_forward": carried_forward,
         "worktrees_indexed": len(wt_reports),
         "worktree_cache_hits": cache_hits,
         "worktree_cache_misses": cache_misses,
         "sqlite_dbs_indexed": len(db_reports),
+        "whole_disk_rows": len(seen["rows"]) if seen else 0,
+        "whole_disk_seconds": seen["seconds"] if seen else 0,
     }
+
+
+SNAPSHOT_EVERY_S = 3600
+SNAPSHOT_MISSING_S = 3 * 3600
+
+
+def refresh_snapshot(policy: Policy, db_path: str, issues_path: str | None = None, lines: tuple[int, ...] = ()
+                     ) -> dict[str, Any]:
+    """Take a snapshot when the newest is an hour old. With none for three hours, open an issue that says why.
+
+    `space_fell`: free space fell under one of `lines` meanwhile, so cleaning is more urgent than measuring."""
+    def age() -> float:
+        if not os.path.isfile(db_path):
+            return float("inf")
+        with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)) as conn:
+            newest = conn.execute("SELECT max(ts) FROM snapshots").fetchone()[0]
+        return time.time() - newest if newest else float("inf")
+
+    out: dict[str, Any] = {"taken": False}
+    try:
+        if age() < SNAPSHOT_EVERY_S:
+            return out
+        scan = run_scan(policy, db_path=db_path, fast=True, whole=True, lines=lines)
+        out.update(taken=True, id=scan["snapshot_id"], seconds=scan["whole_disk_seconds"])
+        auto_resolve_cleared_fingerprints(set(), ("index:",), issues_path)
+        return out
+    except (OSError, KeyError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        out.update(error=f"{type(exc).__name__}: {exc}"[:300], space_fell=isinstance(exc, SpaceFell))
+    try:
+        hours = age() / 3600
+    except sqlite3.Error:
+        hours = float("inf")
+    if hours * 3600 >= SNAPSHOT_MISSING_S:
+        out["issue"] = open_or_bump_issue(
+            title="No disk snapshot for over three hours, so growth cannot be explained",
+            severity="HIGH", category="observability", fingerprint="index:no-snapshot", opened_by="autopilot",
+            detail=(f"Newest is {hours:.1f} hours old. " if hours < float("inf") else "There is none. ") + out["error"],
+            recommended_fix="Run `siso-disk scan --fast --whole` and read its error.", local_path=issues_path,
+        ).get("id")
+    return out
 
 
 def query_latest_snapshot_id(conn: sqlite3.Connection) -> int | None:

@@ -7,7 +7,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from disk_os.cli import main  # noqa: E402
-
 if __name__ == "__main__":
+    # This one stands in front of every test run on the machine, so it loads only what it needs.
+    if sys.argv[1:2] == ["wait"]:
+        from disk_os.gate import main
+
+        raise SystemExit(main(sys.argv[2:]))
+    from disk_os.cli import main
+
     raise SystemExit(main())

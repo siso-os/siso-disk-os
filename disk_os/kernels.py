@@ -66,6 +66,23 @@ def _has_linux_nocow(path: str) -> bool:
         return False
 
 
+def _mark_nocow_dir(dir_path: str, fs_type: str) -> bool:
+    """Best-effort `chattr +C` on an empty Linux Btrfs staging dir: files created inside inherit NOCOW, so the
+    `VACUUM INTO` copy is written once instead of fragmenting under copy-on-write. Never fatal."""
+    if platform.system() != "Linux" or fs_type != "btrfs":
+        return False
+    chattr = shutil.which("chattr")
+    if not chattr:
+        return False
+    try:
+        if os.listdir(dir_path):
+            return _has_linux_nocow(dir_path)  # +C only applies to files created afterwards
+        r = subprocess.run([chattr, "+C", dir_path], capture_output=True, text=True, timeout=2.0)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and _has_linux_nocow(dir_path)
+
+
 def _detect_local_fs_type(path: str) -> str:
     """Determine exact mount filesystem type via /proc/mounts (Linux) or statfs/df (Darwin); rejects tmpfs/nfs/fuse."""
     real = os.path.realpath(path)
@@ -529,7 +546,14 @@ def _open_holders_for_sqlite(db_real: str, db_stat: os.stat_result) -> tuple[boo
 
     if platform.system() == "Darwin":
         if not is_root and (db_stat.st_mode & 0o066):
-            return (False, ["darwin-non-root-requires-0600-db-or-root-for-lsof-proof"])
+            parent_ok = False
+            try:
+                pst = os.stat(os.path.dirname(db_real))
+                parent_ok = (pst.st_uid == my_uid) and ((pst.st_mode & 0o077) == 0)
+            except OSError:
+                parent_ok = False
+            if not parent_ok:
+                return (False, ["darwin-non-root-requires-0600-db-or-root-for-lsof-proof"])
         lsof = shutil.which("lsof") or "/usr/sbin/lsof"
         existing = [p for p in sorted(targets) if os.path.exists(p)]
         if not existing:
@@ -689,6 +713,7 @@ def compact_sqlite(
         os.makedirs(stage_dir, mode=0o700, exist_ok=True)
         if os.lstat(stage_dir).st_dev != main_st.st_dev:
             raise SafetyRefusal("staging dir is on a different st_dev than SQLite DB", 4)
+        staging_nocow = _mark_nocow_dir(stage_dir, _detect_local_fs_type(stage_dir))
 
         ts = int(time.time())
         new_db = os.path.join(stage_dir, f"{db_name}.{ts}.new")
@@ -828,6 +853,7 @@ def compact_sqlite(
                 "actual_df_delta_bytes": actual_df_delta,
                 "tables_verified": len(sig_before["table_counts"]),
                 "journal_mode": sig_before["journal_mode"],
+                "staging_nocow": staging_nocow,
                 "note": "Delete backup_path after confirming app startup to release pinned CoW/backup extents.",
             }
         except Exception:

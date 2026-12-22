@@ -25,10 +25,17 @@ Parallel AI coding agents (Claude Code, Codex, Gemini, T3 Code) quietly destroy 
 - **Autonomous Cleanup Agent & Per-Project Storage Kernel Optimizer** — `siso-disk autopilot --apply`, `siso-disk optimize-audit`, compounding `issue`/`task` ledgers (`ops/`), and 1-command `siso-disk install-agent` across Linux (`systemd` with `MemoryMax`/`CPUQuota`) and macOS (`LaunchAgents`)
 - **Proof-carrying off-host routing** — create-only same-repo GitHub `refs/archive/*` (live-remote `gitleaks` + empty-repo fetch readback) & zero-daemon `rclone serve restic --stdio --append-only` Vault offloads with byte-identical restore verification
 
+## Disk OS 3.0
+
+[Measure jobs, learn budgets and configure verified cold storage](ops/RESOURCE-ENGINE.md). The local-only Mac profile forbids off-host archives and emits integer-only heartbeats. Review a release with `siso-disk release-manifest --json`.
+
 ## Quickstart
 
 ```bash
-# 1. Inspect filesystem & Btrfs/APFS metadata health in <15ms (zero sudo)
+# Before dispatch, supply per-worker peak costs. Values here are examples.
+siso-disk capacity --jobs 3 --disk-gib 2 --ram-gib 1 --replay --json
+
+# 1. Inspect filesystem & Btrfs/APFS metadata health and a one-second processor reading (zero sudo)
 siso-disk doctor
 
 # 2. Fast hourly scan (<5s, <80 MB RAM) or incremental mtime-cached full scan
@@ -38,22 +45,109 @@ siso-disk scan
 # 3. Query consumers, growth deltas, L4 blockers, and per-project storage kernels
 siso-disk top --limit 15
 siso-disk blame --since 24h
+siso-disk scan --fast --whole   # macOS: the whole disk in one pass; the guard does it hourly
+siso-disk blame --since 3h      # every change in free space, and what it cannot explain
 siso-disk dirty
 siso-disk optimize-audit
 
 # 4. Autonomous fail-closed cleanup & rebuildable fleet bootstrap
 siso-disk autopilot              # dry-run preview
 siso-disk autopilot --apply      # L1 caches (>24h) + L1.5 idle lanes (>48h) + expired L2 purge
+siso-disk scratch                # scratch entries: proven-pushed, rescue-packed, or held (INV-24)
+siso-disk scratch adopt <path> --archive   # keep an entry: move it to <house>/_data/archive/<date>-<slug>/
+siso-disk tmp                    # /tmp and /var/tmp children: reap, rescue or hold (INV-25)
 siso-disk install-agent --profile linux-workstation   # or mac-server | mac-client
+siso-disk install-agent --profile linux-workstation --refresh-units   # rewrite stale units only
 
 # 5. Compounding issues & tasks ledger
 siso-disk issue list
 siso-disk task list
 ```
 
+## Run as many test jobs as fit
+
+Put one line in front of a test run, a build or a type check:
+
+```sh
+siso-disk wait --pid $$ --task-class unit-tests
+npm test
+```
+
+It waits until the job's memory and disk fit beside the other jobs that did the same, for at most 45 seconds, and
+never stops anything: the shell goes on by itself. Jobs share processors, up to twice as many as there are. The claim
+ends with the shell. The job claims 2 processors and 1 GiB until it has been measured once, and after that what it took.
+To do this for every coding agent on a machine, load [`hooks/agent-shell.sh`](hooks/agent-shell.sh) in its shells.
+See [Jobs that wait for room](ops/RESOURCE-ENGINE.md#jobs-that-wait-for-room).
+
+## Plan a workload before it writes
+
+Run `capacity` on the target, in the worker's memory scope, with `--path` pointing at the existing build directory.
+Supply both peak **incremental** costs in GiB per concurrent worker. Without costs it only checks current headroom.
+Use observed peaks from a representative build and include shared setup costs conservatively. This check does not reserve capacity.
+Use `run` on the worker for the final check when dispatchers can overlap. For example, a batch of two test workers
+with measured peaks of 0.2 GiB of disk and 0.6 GiB of RAM and one processor per worker can run as follows.
+[Processors](ops/RESOURCE-ENGINE.md#processors) are optional. Without `--cores` they do not decide.
+
+```sh
+siso-disk run --path . --jobs 2 --disk-gib 0.2 --ram-gib 0.6 --cores 1 -- node --test --test-concurrency=2
+```
+
+`run` checks the whole batch and records its declared peaks under one lock before executing the command once.
+It never reduces the command's own concurrency. The job count must match the command. A hold exits 3 without
+launching. A started command receives its original arguments, streams and exit status, so a child can also exit 3.
+Use `capacity --json` separately to inspect `active_jobs`, `claimed_disk_bytes`, `claimed_ram_bytes` and `claimed_cores`.
+
+This is cooperative accounting for callers sharing one local user and state directory. Keep the inherited descriptor
+open for the lifetime of the work. The kernel releases the claim when the last copy closes, including on a crash.
+Programs closing all inherited descriptors release early. Detached children that keep a copy prolong the claim.
+There is no daemon and no physical reservation. Unwrapped jobs can still consume capacity. Use one wrapper per
+batch. Every claim counts against the sampled headroom even across volumes and memory groups. Without `--track` it
+stays whole until the job ends, so memory the job already holds counts twice. Each of at most 128
+concurrent batches uses a reusable 36-byte record with worker count, disk, RAM and floor. The file's modified time
+carries the processors, so versions installed side by side read the same record. No arguments or paths
+are recorded. Replay only considers historical host samples.
+
+| Decision | Exit | Caller action |
+|---|---|---|
+| `ready` | 0 | The requested batch fits the sampled budgets. |
+| `reduce` | 3 | Retry with at most `data.jobs_fit` workers. |
+| `defer` | 3 | No slot fits or a pressure signal is active. Check `data.reasons`. |
+| `unknown` | 3 | Check the path, or the memory or processor probe. Do not start a job on missing evidence. |
+| Invalid input | 2 | Correct the request. |
+
+The default disk floor follows the installed profile. Use `--profile` for a portable check, or `--floor` to model a specific
+reserve. Free space comes from the target filesystem. Estimates of VM trim, clone savings and swap release never buy slots.
+Keep 10% RAM available at both host and effective worker limits. Linux reads MemAvailable, visible cgroup v2 limits and
+memory PSI. macOS estimates available RAM from free and inactive pages. OS pressure is an independent stop signal.
+This is a budget check. Quotas, physical block allocation, I/O throughput and concurrent writers can also limit work.
+
+`--replay` counts observed samples on this machine's **root disk and host RAM** over seven days, using today's request and
+floor. It does not reconstruct a worker's cgroup, other mounts, missing hours or actual job outcomes. Old disk-only samples
+can prove a disk breach but never a successful fit. Nothing is transmitted. [Fleet setup](ops/FLEET-BOOTSTRAP.md) explains rollout.
+
+Use `autopilot` for a preview. Its logical size is the sum of candidate file sizes. Only applied runs report
+`net_free_bytes`, the signed change in free space over the run, including unrelated writes. The fleet uses this same
+measure over the last 24 hours. A missing measurement is unknown. Under RAM pressure automatic dedupe waits until
+the next cycle. Disk OS never kills a process to release memory.
+
+The `phases` object in a maintenance summary reports elapsed milliseconds and signed root free-space movement per
+stage. Use these observations to identify expensive stages. Concurrent writes count toward the movement, so it cannot
+establish which process caused a change. A missing sample makes the two neighbouring changes unknown.
+Previews only report time. Worktree eligibility is checked before and after fencing, including the minimum size.
+
+## Estate move guard
+
+`siso-disk move-guard PATH` (read-only; exit 0 `MOVE-OK`, exit 4 `DO-NOT-MOVE`) refuses a folder that
+`factory/DECISIONS.md` (sisodias/siso-omarchy) names by path or folder name, or that holds the git store of a worktree
+living elsewhere (a `.git` file under `~/SISO_Workspace/_data/worktrees` or `~/Projects` whose `gitdir:` points in).
+`offload`, `quarantine` and `scratch adopt` call it before they move anything. On 16 Dec 2026 a move of
+`siso/mini-runtime-20261018`, pinned by DECISIONS rows 21 and 126 and the store of 5 live worktrees, broke them until
+the rollback. With no readable DECISIONS.md (`SISO_MOVE_GUARD_DECISIONS`, the repo's own, the Mini's
+`~/.local/share/siso-os-live` copy, `~/Projects/siso-os`, `~/Projects/siso-omarchy`) it refuses every move.
+
 ## Safety Invariants & Verification
 
-Every safety invariant ([`INVARIANTS.md`](./INVARIANTS.md), `INV-01`–`INV-09`) is backed by real-filesystem adversarial tests (including loopback Btrfs subvolumes, `openat2` symlink/TOCTOU refusal, crash reconciliation, live `gitleaks` history scanning, and byte-identical Restic restore drills):
+Every safety invariant ([`INVARIANTS.md`](./INVARIANTS.md), `INV-01`–`INV-23`) is backed by real-filesystem adversarial tests (including loopback Btrfs subvolumes, `openat2` symlink/TOCTOU refusal, crash reconciliation, live `gitleaks` history scanning, and byte-identical Restic restore drills):
 
 ```bash
 agents/harness/disk-os/bin/check-all

@@ -6,12 +6,18 @@ import json
 import os
 import re
 import shutil
+import socket
+from pathlib import Path
 import subprocess
 import tempfile
 import time
 from typing import Any
 
 from disk_os.leases import LeaseStore
+from disk_os.fleet import LOCAL_ONLY, MANAGED_WORKSPACES, installed_profile
+from disk_os.house import TENANTS
+from disk_os.policy import Policy
+from disk_os.scanner import _is_sensitive_ignored
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_DELTA_BYTES = 250 * 1024 * 1024
@@ -21,6 +27,21 @@ class ArchiveError(RuntimeError):
     def __init__(self, message: str, exit_code: int = 4) -> None:
         super().__init__(message)
         self.exit_code = exit_code
+
+
+def require_export(tenant: str, path: str, policy: Policy | None = None) -> None:
+    """Positive authorization only. A per-command role or tenant cannot relax the host fence."""
+    if installed_profile() == LOCAL_ONLY or tenant not in TENANTS:
+        raise ArchiveError("tenant or profile is local-only", 2)
+    for p in (Policy.load(), policy):
+        if p is None:
+            continue
+        if p.profile == LOCAL_ONLY or p.tenant not in ("default", tenant) or p.classify(path)[0] == "L0":
+            raise ArchiveError("local-only policy or sacred source", 2)
+    for part in Path(path).resolve().parts:
+        if part.lower().endswith("_workspace") and (part not in MANAGED_WORKSPACES or
+                                                    part.lower() != f"{tenant}_workspace"):
+            raise ArchiveError("workspace tenant mismatch", 2)
 
 
 def _run(
@@ -76,20 +97,27 @@ def archive_git_ref(
     remote: str = "origin",
     slug: str | None = None,
     require_gitleaks: bool = True,
+    *, policy: Policy | None = None, snapshot: str | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
     """Push existing commits to pinned same-repo refs/archive/<date>-<slug> with live delta & fetch proof (INV-07)."""
     real_repo = os.path.realpath(repo_path)
+    require_export(tenant, source or real_repo, policy)
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
+        raise ArchiveError("invalid remote name")
     r_head = _run(["git", "-C", real_repo, "--no-optional-locks", "rev-parse", "HEAD"])
-    if r_head.returncode != 0:
+    if not snapshot and r_head.returncode != 0:
         raise ArchiveError(f"cannot resolve HEAD in {real_repo}")
-    head_oid = r_head.stdout.strip()
+    head_oid = snapshot or r_head.stdout.strip()
 
     # Pin ONE identical fetch & push URL so a hijacked pushurl cannot exfiltrate before fetch verify!
-    r_fetch_url = _run(["git", "-C", real_repo, "--no-optional-locks", "remote", "get-url", remote])
-    r_push_url = _run(["git", "-C", real_repo, "--no-optional-locks", "remote", "get-url", "--push", remote])
+    r_fetch_url = _run(["git", "-C", real_repo, "--no-optional-locks", "remote", "get-url", "--all", remote])
+    r_push_url = _run(["git", "-C", real_repo, "--no-optional-locks", "remote", "get-url", "--push", "--all", remote])
     if r_fetch_url.returncode != 0 or r_push_url.returncode != 0:
         raise ArchiveError(f"remote {remote!r} not configured in {real_repo}")
     remote_url = r_fetch_url.stdout.strip()
+    if not remote_url or "\n" in remote_url or remote_url.startswith("-") or re.search(r"https?://[^/]*@|[?#]", remote_url):
+        raise ArchiveError("remote must have one credential-free URL")
     if r_push_url.stdout.strip() != remote_url:
         raise ArchiveError(f"remote {remote!r} pushurl differs from fetch URL; refusing unpinned push", 4)
 
@@ -109,7 +137,7 @@ def archive_git_ref(
     # Query LIVE destination remote heads via ls-remote (never trust stale local remote-tracking refs!).
     ls_live = _run(["git", "-C", real_repo, "--no-optional-locks", "ls-remote", "--heads", "--tags", remote_url])
     if ls_live.returncode != 0:
-        raise ArchiveError(f"live ls-remote failed on {remote_url}: {ls_live.stderr.strip()}", 4)
+        raise ArchiveError("live ls-remote failed", 4)
     live_remote_oids: list[str] = []
     for line in ls_live.stdout.splitlines():
         parts = line.split()
@@ -137,11 +165,13 @@ def archive_git_ref(
             text=True,
             timeout=60.0,
         )
+        if cat.returncode or len(cat.stdout.splitlines()) != len(obj_ids):
+            raise ArchiveError("outgoing object sizes unavailable")
         for line in cat.stdout.splitlines():
             try:
                 sz = int(line.strip())
-            except ValueError:
-                continue
+            except ValueError as exc:
+                raise ArchiveError("outgoing object size missing") from exc
             if sz > MAX_FILE_BYTES:
                 raise ArchiveError(f"outgoing blob {sz} B exceeds 25 MiB cap; route to Vault", 4)
             total_delta += sz
@@ -150,28 +180,34 @@ def archive_git_ref(
 
     # Mandatory gitleaks git history scan strictly against LIVE destination remote commits!
     gl_bin = shutil.which("gitleaks")
-    if require_gitleaks and not gl_bin:
-        raise ArchiveError("gitleaks binary missing; refusing unverified push", 4)
+    if not gl_bin or not require_gitleaks:
+        raise ArchiveError("gitleaks is mandatory; refusing unverified push", 4)
     rev_spec = " ".join(rev_args)
-    if gl_bin:
-        gl = _run(
-            [gl_bin, "git", real_repo, f"--log-opts={rev_spec}", "--exit-code", "42", "--no-banner", "--redact"]
-        )
+    with tempfile.TemporaryDirectory(prefix="disk-proof-") as tmp:
+        config = Path(tmp, "scan.toml")
+        config.write_text("[extend]\nuseDefault = true\n")
+        gl = _run([gl_bin, "git", real_repo, f"--log-opts={rev_spec}", "--exit-code", "42",
+                   "--no-banner", "--redact", "--config", str(config), "--ignore-gitleaks-allow",
+                   "--gitleaks-ignore-path", tmp], cwd=tmp)
         if gl.returncode == 42:
             raise ArchiveError("gitleaks detected secret in outgoing git history; push refused", 4)
         if gl.returncode != 0:
-            raise ArchiveError(f"gitleaks failed ({gl.returncode}): {gl.stderr.strip()}", 4)
+            raise ArchiveError(f"gitleaks failed ({gl.returncode})", 4)
 
     safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug or os.path.basename(real_repo)).strip("-") or "lane"
     date_str = time.strftime("%Y-%m-%d", time.gmtime())
     archive_ref = f"refs/archive/{date_str}-{safe_slug}"
 
+    if snapshot:
+        host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:12]
+        archive_ref = f"refs/archive/{host}/{safe_slug}/{time.time_ns()}"
+
     # Verify ref does not already exist on pinned remote_url.
     ls_rem = _run(["git", "-C", real_repo, "--no-optional-locks", "ls-remote", "--refs", remote_url, archive_ref])
     if ls_rem.returncode != 0:
-        raise ArchiveError(f"ls-remote preflight failed: {ls_rem.stderr.strip()}", 4)
+        raise ArchiveError("ls-remote preflight failed", 4)
     if ls_rem.stdout.strip():
-        raise ArchiveError(f"archive ref already exists on {remote_url}: {archive_ref}", 4)
+        raise ArchiveError(f"archive ref already exists: {archive_ref}", 4)
 
     # Expected-absent create-only push directly to pinned remote_url.
     push = _run(
@@ -187,14 +223,14 @@ def archive_git_ref(
         ]
     )
     if push.returncode != 0:
-        raise ArchiveError(f"expected-absent archive push failed: {push.stderr.strip()}", 4)
+        raise ArchiveError("expected-absent archive push failed", 4)
 
     # Independent verification: fresh empty temp repo fetch + exact OID readback!
     with tempfile.TemporaryDirectory(prefix="siso-disk-verify-") as tmp:
         _run(["git", "init", "-q", tmp])
         ft = _run(["git", "-C", tmp, "fetch", "--depth=1", remote_url, archive_ref])
         if ft.returncode != 0:
-            raise ArchiveError(f"fresh-repo fetch verification failed: {ft.stderr.strip()}", 4)
+            raise ArchiveError("fresh-repo fetch verification failed", 4)
         fh = _run(["git", "-C", tmp, "rev-parse", "FETCH_HEAD"])
         fetched_oid = fh.stdout.strip()
         if fetched_oid != head_oid:
@@ -204,7 +240,7 @@ def archive_git_ref(
         tenant=tenant,
         action="ARCHIVE_GITHUB_REF",
         level="L2",
-        path=real_repo,
+        path=source or real_repo,
         head_oid=head_oid,
         dest_kind="git-archive-ref",
         dest_ref=f"{remote_url}#{archive_ref}",
@@ -282,11 +318,14 @@ def vault_offload_restic(
     tenant: str,
     rclone_ssh_host: str | None = None,
     verify_restore: bool = True,
-    allowed_tenants: tuple[str, ...] = ("siso", "halo", "default", "test"),
+    allowed_tenants: tuple[str, ...] = (*TENANTS, "default", "test"),
     allowed_source_prefixes: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Offload a path to per-tenant Restic Vault (local or SSH rclone --append-only) + typed restore check."""
+    """Local Restic restore drill. All off-host transfers go through tiering."""
+    require_export(tenant, source_path)
     norm_tenant = tenant.strip().lower()
+    if rclone_ssh_host or not os.path.isabs(repo_spec) or not verify_restore:
+        raise ArchiveError("external Vault transfers require a UUID-bound directory contract", 2)
     if norm_tenant not in allowed_tenants:
         raise ArchiveError(
             f"tenant fence violation (INV-06): tenant {tenant!r} is forbidden on this Vault target",
@@ -308,8 +347,6 @@ def vault_offload_restic(
             )
 
     base_cmd = [restic, "-r", repo_spec]
-    if rclone_ssh_host:
-        base_cmd.extend(["-o", f"rclone.program=ssh {rclone_ssh_host}"])
     env = {"RESTIC_PASSWORD": password}
 
     bk = _run(
@@ -355,8 +392,7 @@ def vault_offload_restic(
                 raise ArchiveError("typed byte-identical restore verification FAILED", 4)
             verified_entries = len(src_manifest)
 
-    rclone_flag = f"-o rclone.program='ssh {rclone_ssh_host}' " if rclone_ssh_host else ""
-    restore_cmd = f"restic {rclone_flag}-r {repo_spec} restore {snap_id} --target /tmp/restore-{snap_id[:8]}"
+    restore_cmd = f"restic -r {repo_spec} restore {snap_id} --target /tmp/restore-{snap_id[:8]}"
     rcpt = store.record_receipt(
         tenant=norm_tenant,
         action="OFFLOAD_VAULT_RESTIC",
@@ -376,3 +412,57 @@ def vault_offload_restic(
         "verified_entries": verified_entries,
         "restore_cmd": restore_cmd,
     }
+
+
+def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved: list[str]) -> dict:
+    """Construct a snapshot in a disposable object store. Never write the live index, refs or objects."""
+    repo = Path(path).resolve()
+    require_export(tenant, str(repo), policy)
+
+    def git(root: Path, *args: str, env: dict | None = None) -> str:
+        result = _run(["git", "--no-optional-locks", "-C", str(root), *args], env=env, binary=True)
+        if result.returncode:
+            raise ArchiveError("snapshot git preflight or write failed")
+        return os.fsdecode(result.stdout).rstrip("\n")
+
+    if Path(git(repo, "rev-parse", "--show-toplevel")) != repo:
+        raise ArchiveError("preserve requires the repository root")
+    head = git(repo, "rev-parse", "HEAD")
+    objects = git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    url = git(repo, "remote", "get-url", "--all", "origin")
+    if ("\n" in url or "\n" in objects or url.startswith("-")
+            or url != git(repo, "remote", "get-url", "--push", "--all", "origin")):
+        raise ArchiveError("unpinned origin pushurl")
+    if git(repo, "ls-files", "-u"):
+        raise ArchiveError("unresolved index")
+    # Include new files explicitly staged by the owner. Never expand untracked pathspecs or ignored files.
+    staged = git(repo, "diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", head)
+    others = set(git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
+    if any(not name or name not in others for name in approved):
+        raise ArchiveError("approval must name an exact, non-ignored untracked file")
+    additions = set(filter(None, staged.split("\0"))) | set(approved)
+    for name in additions:
+        f = repo / name
+        if not f.is_file() or f.resolve() != f or _is_sensitive_ignored(name) or policy.classify(str(f))[0] == "L0":
+            raise ArchiveError("sensitive, missing or unsafe addition")
+    with tempfile.TemporaryDirectory(prefix="disk-preserve-") as temp:
+        tmp = Path(temp)
+        git(tmp, "init", "-q")
+        git(tmp, "remote", "add", "origin", url)
+        (tmp / ".git/objects/info/alternates").write_text(objects + "\n")
+        env = {"GIT_INDEX_FILE": str(tmp / "snapshot.index"), "GIT_WORK_TREE": str(repo),
+               "GIT_DIR": str(tmp / ".git"), "GIT_LITERAL_PATHSPECS": "1",
+               "GIT_AUTHOR_NAME": "Disk OS", "GIT_AUTHOR_EMAIL": "local@invalid",
+               "GIT_COMMITTER_NAME": "Disk OS", "GIT_COMMITTER_EMAIL": "local@invalid"}
+        git(repo, "read-tree", head, env=env)
+        git(repo, "add", "-u", "--", ".", env=env)
+        if additions:
+            git(repo, "add", "--", *sorted(additions), env=env)
+        tree = git(repo, "write-tree", env=env)
+        changed = git(tmp, "diff", "--name-only", "-z", head, tree)
+        for name in filter(None, changed.split("\0")):
+            if _is_sensitive_ignored(name) or policy.classify(str(repo / name))[0] == "L0":
+                raise ArchiveError("sensitive tracked change")
+        commit = git(repo, "commit-tree", tree, "-p", head, "-m", "Preserved working tree", env=env)
+        return archive_git_ref(str(tmp), store, tenant, slug=repo.name, policy=policy,
+                               snapshot=commit, source=str(repo))

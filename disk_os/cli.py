@@ -2,16 +2,39 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import subprocess
 import os
 import sqlite3
 import time
 from typing import Any
 
-from disk_os.archive import ArchiveError, archive_git_ref
-from disk_os.autopilot import optimize_audit, run_autopilot
+from disk_os.archive import ArchiveError, archive_git_ref, preserve
+from disk_os import fingerprint, release, telemetry, tiering
+from disk_os.fleet import LOCAL_ONLY, STATES
+from disk_os import finished
+from disk_os.autopilot import holders_in_words, optimize_audit, report_big_folders, run_autopilot, run_guard, sound_alarm, sweep_finished
+from disk_os.capacity import Workload, capacity, gib_bytes, run as run_budgeted, thousandths
+from disk_os.clones import unique_usage
+from disk_os.dedupe import dedupe_group, dedupe_policy_groups
+from disk_os.dup_repos import audit_duplicate_repos
+from disk_os.reapers import (
+    detect_orphaned_headless_browsers,
+    prune_git_garbage,
+    reap_orphaned_headless_browsers,
+)
 from disk_os.btrfs import detect_engine
-from disk_os.fleet import install_agent
-from disk_os.fleet_plane import VERSION, build_heartbeat, collect_fleet, render_fleet_html
+from disk_os.fleet import GUARD_FLOOR_GIB, external_scan, install_agent, installed_profile, units_stale
+from disk_os.fleet_plane import (
+    VERSION,
+    build_heartbeat,
+    collect_fleet,
+    default_notice_path,
+    node_labels,
+    notify_low_disks,
+    render_fleet_html,
+)
 from disk_os.fs_ops import FsOpError, run_lock
 from disk_os.kernels import clone_deps, compact_sqlite
 from disk_os.leases import LeaseError, LeaseStore, default_lease_db
@@ -23,8 +46,20 @@ from disk_os.mutator import (
     undo_quarantine,
 )
 from disk_os.policy import Policy
-from disk_os.pressure import collect_pressure
+from disk_os.pressure import collect_cpu, collect_pressure
+from disk_os.scratch import adopt_scratch, discover_scratch_entries, sweep_scratch
+from disk_os.holders import rows_of, surveys
+from disk_os.sight import explain
+from disk_os.tmpwatch import (
+    PERSISTENT_GATE_H,
+    root_kind,
+    stale_persistent_entries,
+    sweep_tmp,
+    tmpfs_health,
+)
+from disk_os.autopilot import worktree_activity_ns
 from disk_os.scanner import (
+    _bounded_tree_size,
     default_state_db,
     dump_json_envelope,
     format_bytes,
@@ -32,6 +67,7 @@ from disk_os.scanner import (
     inspect_sqlite_db,
     parse_duration_seconds,
     query_latest_snapshot_id,
+    refresh_snapshot,
     run_scan,
 )
 from disk_os.tracker import (
@@ -165,6 +201,45 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
         finally:
             conn.close()
 
+    # 5. v2.9: tmpfs fill (RAM), stale /var/tmp, unbacked scratch and stale scheduler units.
+    tmp_health: list[dict[str, Any]] = []
+    tmp_paths = policy.tmp_roots or ("/tmp",)
+    for tp in tmp_paths:
+        try:
+            if not os.path.isdir(tp) or root_kind(tp) != "tmpfs":
+                continue
+            h = tmpfs_health(tp, du_budget_s=0.0, top_n=0)
+        except OSError:
+            continue
+        tmp_health.append(h)
+        if h["used_pct"] >= 95.0:
+            score -= 20
+            findings.append({"severity": "CRIT", "code": "tmpfs-full", "penalty": -20,
+                             "detail": f"{tp} tmpfs (RAM) is {h['used_pct']:.0f}% full; run `siso-disk tmp --apply`"})
+        elif h["used_pct"] >= 80.0:
+            score -= 8
+            findings.append({"severity": "WARN", "code": "tmpfs-high", "penalty": -8,
+                             "detail": f"{tp} tmpfs (RAM) is {h['used_pct']:.0f}% full"})
+    stale_tmp = stale_persistent_entries(policy)
+    if stale_tmp["count"] > 0:
+        score -= 3
+        findings.append({"severity": "WARN", "code": "var-tmp-stale", "penalty": -3,
+                         "detail": f"{stale_tmp['count']} own entr(y/ies) in persistent tmp roots idle > "
+                                   f"{PERSISTENT_GATE_H:.0f}h (`siso-disk tmp`)"})
+    unbacked = [i for i in list_issues(status="open", scope="local")
+                if str(i.get("fingerprint", "")).startswith("scratch:unbacked:")]
+    if unbacked:
+        score -= 5
+        findings.append({"severity": "WARN", "code": "scratch-unbacked", "penalty": -5,
+                         "detail": ", ".join(f"{i['fingerprint'].split(':', 2)[2]}: {i.get('title', '')}" for i in unbacked[:3])})
+    units = units_stale()
+    if units and units["stale"]:
+        score -= 5
+        findings.append({"severity": "WARN", "code": "units-stale", "penalty": -5,
+                         "detail": f"{len(units['stale'])} scheduler unit(s) differ from this release "
+                                   f"({', '.join(units['stale'][:4])}); run `siso-disk install-agent --profile "
+                                   f"{units['profile']} --refresh-units`"})
+
     if env_traps > 0:
         score -= 4
         findings.append(
@@ -173,6 +248,22 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
                 "code": "ignored-env-in-worktrees",
                 "penalty": -4,
                 "detail": f"{env_traps} ignored secret/DB file(s) inside mutable worktrees (held at L4)",
+            }
+        )
+
+    orphaned_browsers = detect_orphaned_headless_browsers(min_age_s=600)
+    if orphaned_browsers:
+        tot_rss = sum(int(b.get("rss_bytes", 0)) for b in orphaned_browsers)
+        score -= 5
+        findings.append(
+            {
+                "severity": "WARN",
+                "code": "orphaned-headless-browsers",
+                "penalty": -5,
+                "detail": (
+                    f"{len(orphaned_browsers)} leaked headless browser instance(s) "
+                    f"({format_bytes(tot_rss)} RSS, 0 CDP clients); run `siso-disk guard --apply`"
+                ),
             }
         )
 
@@ -192,7 +283,9 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
             "policy_source": policy.policy_source,
             "index_age_s": index_age_s,
             "health": health.to_dict(),
+            "cpu": collect_cpu(),
             "sqlite_dbs": dbs,
+            "tmpfs": tmp_health,
             "findings": findings,
         },
         hints,
@@ -208,24 +301,53 @@ def _cmd_top(db_path: str, limit: int) -> tuple[dict[str, Any], list[str]]:
         if snap_id is None:
             return ({"items": [], "snapshot_id": None}, ["Run `siso-disk scan` first."])
         rows = conn.execute(
-            "SELECT path, bytes, file_count, level, reason FROM regions "
+            "SELECT path, bytes, file_count, level, reason, truncated FROM regions "
             "WHERE snapshot_id=? ORDER BY bytes DESC LIMIT ?",
             (snap_id, limit),
         ).fetchall()
     finally:
         conn.close()
     items = [
-        {"path": p, "bytes": b, "files": c, "level": l, "reason": r} for (p, b, c, l, r) in rows
+        {"path": p, "bytes": b, "files": c, "level": l, "reason": r,
+         "lower_bound": int(t) == 1, "carried_forward": int(t) == 2}
+        for (p, b, c, l, r, t) in rows
     ]
-    return ({"snapshot_id": snap_id, "items": items}, [])
+    hints: list[str] = []
+    n_low = sum(1 for i in items if i["lower_bound"] or i["carried_forward"])
+    if n_low:
+        hints.append(
+            f"{n_low} region(s) hit the scan budget: >= is a lower bound, ~ is the last complete size from the "
+            "past 7 days. Exact: `siso-disk scan --no-worktrees --budget 120`."
+        )
+    hints.append("Sizes are du-style: every APFS/Btrfs clone counts in full. Physical bytes: `siso-disk unique ~`.")
+    return ({"snapshot_id": snap_id, "items": items}, hints)
 
 
-def _cmd_blame(db_path: str, since: str, limit: int) -> tuple[dict[str, Any], list[str]]:
+def _blame_whole_disk(conn: sqlite3.Connection, window_s: int, limit: int, policy: Policy | None) -> dict[str, Any] | None:
+    """Every change in free space between two whole-disk surveys, or None without two of them."""
+    taken = surveys(conn)
+    if len(taken) < 2:
+        return None
+    last, last_ts = taken[-1]
+    first, first_ts = next((row for row in reversed(taken) if row[1] <= last_ts - window_s), taken[0])
+    data = explain(rows_of(conn, first), rows_of(conn, last))
+    for row in data["deltas"]:
+        row["level"] = policy.classify(row["path"])[0] if policy and row["kind"] == "folder" else row["kind"]
+    shown, rest = data["deltas"][:limit], data["deltas"][limit:]
+    return {**data, "deltas": shown, "other_changes": len(rest),
+            "other_delta_bytes": sum(row["delta_bytes"] for row in rest),
+            "from_snapshot": first, "to_snapshot": last, "elapsed_s": last_ts - first_ts, "whole_disk": True}
+
+
+def _cmd_blame(db_path: str, since: str, limit: int, policy: Policy | None = None) -> tuple[dict[str, Any], list[str]]:
     if not os.path.isfile(db_path):
         return ({"deltas": []}, ["Run `siso-disk scan` at least twice to track growth deltas."])
     window_s = parse_duration_seconds(since)
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
     try:
+        whole = _blame_whole_disk(conn, window_s, limit, policy)
+        if whole:
+            return (whole, [])
         latest = conn.execute(
             "SELECT id, ts, df_free_bytes, unallocated_bytes, meta_phys_used_bytes "
             "FROM snapshots ORDER BY id DESC LIMIT 1"
@@ -345,7 +467,40 @@ def _cmd_dirty(db_path: str) -> tuple[dict[str, Any], list[str]]:
     return ({"snapshot_id": snap_id, "count": len(blockers), "blockers": blockers}, [])
 
 
-def _cmd_plan(db_path: str) -> tuple[dict[str, Any], list[str]]:
+def _plan_scratch_tmp(policy: Policy | None) -> dict[str, Any]:
+    """Cheap, read-only previews: no git, no network, no hashing (the real verdicts need `scratch` / `tmp`)."""
+    out: dict[str, Any] = {}
+    deadline = time.monotonic() + 2.0
+    if policy is not None and policy.scratch_roots:
+        entries = discover_scratch_entries(policy)
+        cutoff = time.time() - policy.scratch_idle_days * 86400.0
+        idle, size, trunc = 0, 0, False
+        for e in entries:
+            try:
+                if os.lstat(e["path"]).st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            idle += 1
+            if os.path.isdir(e["path"]) and not os.path.islink(e["path"]):
+                b, _f, t = _bounded_tree_size(e["path"], deadline)
+                size, trunc = size + b, trunc or t
+        out["scratch"] = {"entries": len(entries), "idle_entries": idle, "bytes": size, "lower_bound": trunc,
+                          "reclaimable": "proof-gated",
+                          "note": "INV-24: only clean live-pushed or rescued+drilled entries; run `siso-disk scratch`"}
+    else:
+        out["scratch"] = {"entries": 0, "bytes": 0, "reclaimable": "proof-gated", "note": "no scratch_roots"}
+    if policy is not None and policy.tmp_roots:
+        res = sweep_tmp(policy, None, apply=False, preview=True)
+        out["tmp"] = {"candidates": res["reaped_count"], "bytes": res["reaped_bytes"], "held": res["held_count"],
+                      "reclaimable": "proof-gated",
+                      "note": "INV-25: owned, class + age gated, rescued or known blobs only; run `siso-disk tmp`"}
+    else:
+        out["tmp"] = {"candidates": 0, "bytes": 0, "reclaimable": "proof-gated", "note": "no tmp_roots"}
+    return out
+
+
+def _cmd_plan(db_path: str, policy: Policy | None = None, min_idle_hours: float = 48.0) -> tuple[dict[str, Any], list[str]]:
     if not os.path.isfile(db_path):
         return ({"tiers": {}}, ["Run `siso-disk scan` first."])
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
@@ -354,39 +509,120 @@ def _cmd_plan(db_path: str) -> tuple[dict[str, Any], list[str]]:
         if snap_id is None:
             return ({"tiers": {}}, ["Run `siso-disk scan` first."])
         reg_rows = conn.execute(
-            "SELECT level, COUNT(*), COALESCE(SUM(bytes),0) FROM regions "
+            "SELECT level, COUNT(*), COALESCE(SUM(bytes),0), COALESCE(SUM(truncated > 0),0) FROM regions "
             "WHERE snapshot_id=? GROUP BY level",
             (snap_id,),
         ).fetchall()
         wt_l2 = conn.execute(
             "SELECT COUNT(*) FROM worktrees WHERE snapshot_id=? AND level='L2'", (snap_id,)
         ).fetchone()[0]
-        hib_row = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(hibernatable_bytes),0) FROM worktrees "
-            "WHERE snapshot_id=? AND hibernatable_bytes > 0 AND live_proc=0",
+        hib_rows = conn.execute(
+            "SELECT path, hibernatable_bytes FROM worktrees "
+            "WHERE snapshot_id=? AND hibernatable_bytes > 0 AND live_proc=0 AND level NOT IN ('L0', 'L4')",
             (snap_id,),
-        ).fetchone()
+        ).fetchall()
     finally:
         conn.close()
+    # Idle by worktree-scoped git activity only (INV-26): a sibling's fetch rewriting packed-refs is not activity.
+    idle_cutoff_ns = int((time.time() - min_idle_hours * 3600.0) * 1e9)
+    idle = [(p, int(b)) for p, b in hib_rows if (worktree_activity_ns(p)[0] or idle_cutoff_ns + 1) <= idle_cutoff_ns]
+    hib_row = (len(idle), sum(b for _, b in idle))
 
-    tiers = {lvl: {"regions": int(cnt), "bytes": int(b)} for (lvl, cnt, b) in reg_rows}
+    _PLAN_TIER_META: dict[str, tuple[bool, str]] = {
+        "L0": (False, "SACRED — never reclaimable (INV-01)"),
+        "L1": (True, "reclaimable regenerable caches (logical bytes; CoW/APFS clones overstate physical savings)"),
+        "L2": (True, "reclaimable disposable/quarantine artifacts"),
+        "L3": (False, "archive-candidate (requires verified archive before removal)"),
+        "L4": (False, "HOLD — protected/unclassified, never auto-reclaimed"),
+    }
+    tiers: dict[str, Any] = {}
+    for lvl, cnt, b, t in reg_rows:
+        reclaimable, note = _PLAN_TIER_META.get(lvl, (False, "HOLD — unclassified, never auto-reclaimed"))
+        tiers[lvl] = {
+            "regions": int(cnt),
+            "bytes": int(b),
+            "lower_bound_regions": int(t),
+            "reclaimable": reclaimable,
+            "note": note,
+        }
     tiers["L1.5"] = {
         "idle_worktrees": int(hib_row[0]),
         "hibernatable_bytes": int(hib_row[1]),
-        "note": "Strict git-ls-files-verified build dirs only; leaves .git, edits, and .env untouched",
+        "reclaimable": True,
+        "note": "Idle (worktree-scoped activity) L1/L2 lanes only; strict git-ls-files-verified build dirs",
     }
-    tiers["L2_clean_worktrees"] = {"count": int(wt_l2)}
+    tiers.update(_plan_scratch_tmp(policy))
+    tiers["L2_clean_worktrees"] = {"count": int(wt_l2), "reclaimable": True}
+    reclaimable_logical_bytes = sum(
+        int(v.get("bytes", v.get("hibernatable_bytes", 0)))
+        for k, v in tiers.items()
+        if isinstance(v, dict) and v.get("reclaimable") is True
+    )
     return (
         {
             "mode": "read-only-dry-run",
             "snapshot_id": snap_id,
+            "reclaimable_logical_bytes": reclaimable_logical_bytes,
             "tiers": tiers,
         },
-        ["Phase 1 is strictly read-only; no files are modified by `plan`."],
+        [
+            "Phase 1 is strictly read-only; no files are modified by `plan`.",
+            "L0 is SACRED (never reclaimable) and L4 is HOLD (never auto-reclaimed); excluded from reclaimable_logical_bytes.",
+        ],
     )
 
 
+def _size(n: int | None) -> str:
+    return format_bytes(n) if n is not None else "unknown"
+
+
+def _cores(cpu: dict[str, Any]) -> str:
+    if cpu["cores_idle"] is None:
+        text = f"unknown ({cpu['error']})"
+    else:
+        text = f"{cpu['cores_idle']:.1f} idle of {cpu['cores_total']:g}"
+        if cpu["fast_cores"] is not None:
+            text += (f" (fast {cpu['fast_idle']:.1f} of {cpu['fast_cores']}, "
+                     f"slow {cpu['slow_idle']:.1f} of {cpu['slow_cores']})")
+    load = cpu["load_1m"] if cpu["load_1m"] is not None else "unknown"
+    return f"Processors: {text}, this decides  |  load average {load}, this never decides"
+
+
+def _finished_lines(found: dict[str, Any]) -> list[str]:
+    if not found.get("enabled"):
+        return []
+    kept = ", ".join(f"{n} {why}" for why, n in sorted(found["kept"].items(), key=lambda row: -row[1]))
+    lines = [found["error"]] if found.get("error") else [
+        f"FINISHED COPIES: {'removed' if found['apply'] else 'would remove'} {len(found['removed'])}. Staying: {kept or 'none'}."]
+    if found.get("stopped"):
+        lines.append("  It stopped before it had seen every copy. The next run goes on.")
+    return lines + [f"  {row['path']} ({row['branch'] or row['head_oid'][:12]}, idle {row['idle_hours']} h"
+                    + (f"; back with: siso-disk undo {row['op_id']})" if row.get("op_id") else ")") for row in found["removed"]]
+
+
+def _net(s: dict[str, Any]) -> str:
+    return f"net-free={_size(s['net_free_bytes'])}" if s["mode"] == "apply" else "preview"
+
+
+def _print_slowest(summary: dict[str, Any]) -> None:
+    if summary.get("phases"):
+        phase, metrics = max(summary["phases"].items(), key=lambda item: item[1]["elapsed_ms"])
+        change = f" net-free={_size(metrics['net_free_bytes'])}" if summary["mode"] == "apply" else ""
+        print(f"  Longest phase: {phase} {metrics['elapsed_ms']}ms{change}")
+
+
+def _burn_text(burn: dict[str, Any]) -> str:
+    if burn["gbpd_7d"] < 0 or burn["days_to_floor"] < 0:
+        return "learning"
+    return f"{burn['gbpd_7d']:.2f}G/d"
+
+
 def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: int) -> None:
+    if cmd == "move-guard":
+        for line in data["refused"]:
+            print(f"  refused: {line}")
+        print(f"{data['verdict']} {data['path']}  [{elapsed_ms}ms]")
+        return
     if cmd == "doctor":
         h = data["health"]
         print(f"HEALTH SCORE: {data['score']}/100 ({data['status']})  [{elapsed_ms}ms]")
@@ -394,6 +630,7 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             f"  Engine: {h['engine']} ({h['mount']})  |  Free: {format_bytes(h['df_free_bytes'])}  |  "
             f"Unallocated: {format_bytes(h['unallocated_bytes'])}"
         )
+        print(f"  {_cores(data['cpu'])}")
         if h["engine"] == "btrfs":
             print(
                 f"  Metadata ({h['meta_ratio']:.0f}x): {format_bytes(h['meta_phys_used_bytes'])} / "
@@ -418,8 +655,10 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
     elif cmd == "top":
         print(f"TOP REGIONS (snapshot #{data.get('snapshot_id')}, {elapsed_ms}ms):")
         for item in data["items"]:
+            mark = "≥" if item.get("lower_bound") else ("~" if item.get("carried_forward") else " ")
+            size = mark + format_bytes(item["bytes"])
             print(
-                f"  {item['level']:4s}  {format_bytes(item['bytes']):>11s}  "
+                f"  {item['level']:4s}  {size:>12s}  "
                 f"{item['files']:>7d} files  {item['path']}"
             )
     elif cmd == "blame":
@@ -430,6 +669,12 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         for d in data.get("deltas", []):
             sign = "+" if d["delta_bytes"] >= 0 else ""
             print(f"  {sign}{format_bytes(d['delta_bytes']):>11s}  [{d['level']:4s}]  {d['path']}")
+        if data.get("whole_disk"):
+            if data["other_changes"]:
+                print(f"  {format_bytes(data['other_delta_bytes']):>12s}  in {data['other_changes']} smaller changes")
+            print(f"  {format_bytes(data['unexplained_bytes']):>12s}  not explained: held where no scan can read")
+            print(f"  Free space went from {format_bytes(data['free_was_bytes'])} to {format_bytes(data['free_bytes'])} "
+                  f"({format_bytes(data['df_free_delta_bytes'])}).")
     elif cmd == "dirty":
         print(f"L4 WORKTREE BLOCKERS ({data.get('count', 0)} found, {elapsed_ms}ms):")
         for b in data.get("blockers", [])[:25]:
@@ -439,13 +684,31 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             )
     elif cmd == "plan":
         print(f"DRY-RUN RECLAMATION PLAN (snapshot #{data.get('snapshot_id')}, {elapsed_ms}ms):")
-        for tier, info in sorted(data.get("tiers", {}).items()):
-            print(f"  {tier:20s}  {info}")
+        tiers = data.get("tiers", {})
+        reclaim_items = [(k, v) for k, v in sorted(tiers.items()) if isinstance(v, dict) and v.get("reclaimable") is True]
+        gated_items = [(k, v) for k, v in sorted(tiers.items()) if isinstance(v, dict) and v.get("reclaimable") == "proof-gated"]
+        protected_items = [(k, v) for k, v in sorted(tiers.items())
+                           if not (isinstance(v, dict) and v.get("reclaimable") in (True, "proof-gated"))]
+        print(
+            f"  RECLAIMABLE TIERS (logical={format_bytes(data.get('reclaimable_logical_bytes', 0))}; "
+            "CoW/APFS clones overstate physical savings):"
+        )
+        for tier, info in reclaim_items:
+            print(f"    {tier:20s}  {info}")
+        if gated_items:
+            print("  PROOF-GATED TIERS (reclaimed only after per-entry proof or rescue; excluded from the total):")
+            for tier, info in gated_items:
+                print(f"    {tier:20s}  {info}")
+        if protected_items:
+            print("  PROTECTED / NON-RECLAIMABLE TIERS (NEVER RECLAIMED; excluded from reclaimable total):")
+            for tier, info in protected_items:
+                label = "L0 SACRED, never reclaimable" if tier == "L0" else ("L4 HOLD, never auto-reclaimed" if tier == "L4" else tier)
+                print(f"    {label:30s}  {info}")
     elif cmd == "autopilot":
         s = data["summary"]
         print(
             f"AUTOPILOT ({s['mode']}, {s['machine']}) [{elapsed_ms}ms]: "
-            f"reclaimed={format_bytes(s['total_reclaimed_bytes'])} "
+            f"{_net(s)} logical={format_bytes(s['total_reclaimed_bytes'])} "
             f"(L1={s['l1_pruned_count']} items/{format_bytes(s['l1_reclaimed_bytes'])}, "
             f"sessions={s['l1_sessions_reaped_count']} reaped/{format_bytes(s['l1_sessions_reclaimed_bytes'])} "
             f"{s['l1_sessions_held_count']} held, "
@@ -453,9 +716,122 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             f"L2-purged={s['l2_purged_count']})"
         )
         print(
+            f"  Git garbage: {s.get('git_garbage_count', 0)} file(s)/{format_bytes(s.get('git_garbage_reclaimed_bytes', 0))}  |  "
+            f"dedupe: {format_bytes(s.get('dedupe_bytes', 0))}  |  trigger={s.get('trigger')} escalated={s.get('escalated')}"
+        )
+        print(
+            f"  Scratch: {s.get('scratch_reaped_count', 0)} reaped, {s.get('scratch_rescued_count', 0)} rescued, "
+            f"{s.get('scratch_held_count', 0)} held  |  tmp: {s.get('tmp_reaped_count', 0)} reaped/"
+            f"{format_bytes(s.get('tmp_reaped_bytes', 0))}, {s.get('tmp_rescued_count', 0)} rescued, "
+            f"{s.get('tmp_held_count', 0)} held  |  L2 quarantined: {s.get('l2_quarantined_count', 0)}  |  "
+            f"lane skips: {s.get('hib_skip_reasons', {})}"
+        )
+        if s["dedupe_deferred_for"]:
+            print("  Dedupe deferred: " + ", ".join(s["dedupe_deferred_for"]))
+        print(
             f"  Free: {format_bytes(s['df_free_before_bytes'])} -> {format_bytes(s['df_free_after_bytes'])}  |  "
             f"Active issues: {len(s['issues_active'])}  |  Auto-resolved: {len(s['issues_auto_resolved'])}"
         )
+        _print_slowest(s)
+    elif cmd == "guard":
+        print(
+            f"GUARD [{elapsed_ms}ms]: free={format_bytes(data['free_bytes'])} floor={format_bytes(data['floor_bytes'])} "
+            f"action={data.get('action')}"
+        )
+        if data.get("snapshot", {}).get("taken"):
+            print(f"  snapshot #{data['snapshot']['id']} taken in {data['snapshot']['seconds']}s")
+        for line in _finished_lines(data.get("finished") or {}):
+            print(f"  {line}")
+        for row in data.get("big_folders", []):
+            over = f"over its limit of {row['limit_gib']:g} GiB" if row["limit_gib"] is not None else (
+                "no limit" if row["owner"] else "no owner")
+            print(f"  {format_bytes(row['bytes'])} {row['path']}: {over} ({row['owner'] or 'name one in the policy'})")
+        if data.get("orphaned_browsers"):
+            ob = data["orphaned_browsers"]
+            verb = "reaped" if not ob.get("dry_run") else "detected"
+            print(
+                f"  orphaned-browsers: {verb} {ob['detected_count']} instance(s) "
+                f"(+{ob['helper_count']} helpers, {format_bytes(ob['rss_bytes'])} RSS)"
+            )
+        if data.get("alarm"):
+            print(f"  alarm: {data['alarm']}")
+        if data.get("why"):
+            print(f"  {data['why']}\n  {data['holders']}")
+        if data.get("tmp"):
+            t = data["tmp"]
+            print(f"  tmpfs: {t.get('used_pct')}% (threshold {t.get('threshold_pct'):g}%) action={t.get('action')}")
+        if data.get("autopilot"):
+            s = data["autopilot"]
+            print(
+                f"  {_net(s)} logical={format_bytes(s['total_reclaimed_bytes'])} free {format_bytes(s['df_free_before_bytes'])} -> "
+                f"{format_bytes(s['df_free_after_bytes'])} (git={format_bytes(s['git_garbage_reclaimed_bytes'])}, "
+                f"dedupe={format_bytes(s['dedupe_bytes'])})"
+            )
+            _print_slowest(s)
+    elif cmd == "unique":
+        print(
+            f"UNIQUE ({data['mapper']}, depth {data['depth']}) [{elapsed_ms}ms]: logical "
+            f"{format_bytes(data['total_logical_bytes'])}, physical {format_bytes(data['total_physical_bytes'])}, "
+            f"saved by clones {format_bytes(data['clone_saved_bytes'])}{' (TRUNCATED)' if data['truncated'] else ''}"
+        )
+        print(f"  {'physical':>11s}  {'logical':>11s}  {'shared-out':>11s}  region")
+        for r in data["regions"]:
+            print(
+                f"  {format_bytes(r['physical_bytes']):>11s}  {format_bytes(r['logical_bytes']):>11s}  "
+                f"{format_bytes(r['cross_shared_bytes']):>11s}  {r['path']}"
+            )
+    elif cmd == "finished":
+        for line in _finished_lines(data):
+            print(line)
+        for row in data["why"]:
+            print(f"  stays {row['path']}: {row['reason']}")
+    elif cmd == "dedupe":
+        groups = data.get("groups") or [data]
+        for g in groups:
+            if isinstance(g.get("skipped"), str):
+                print(f"DEDUPE {g.get('name', '')}: skipped ({g['skipped']})")
+                continue
+            print(
+                f"DEDUPE {g.get('name', 'ad-hoc')} ({g['mode']}, {g['members']} members) [{elapsed_ms}ms]: "
+                f"deduped {g['deduped']} files / {format_bytes(g['deduped_bytes'])}, candidates "
+                f"{format_bytes(g['candidate_bytes'])}, already shared {g['already_shared']}, differs {g['differs']}, "
+                f"skipped {g['skipped']} {g['skip_reasons']}{' TRUNCATED' if g['truncated'] else ''}"
+            )
+            for r in g.get("races", []):
+                print(f"  RACE: {r}")
+        print(f"  Free-space delta: {format_bytes(data.get('free_delta_bytes', 0))}")
+    elif cmd == "git-garbage":
+        mode = "dry-run" if data["dry_run"] else "applied"
+        print(f"GIT-GARBAGE ({mode}) [{elapsed_ms}ms]: {data['removed_count']} file(s), {format_bytes(data['reclaimed_bytes'])}")
+        for r in data["removed"][:20]:
+            print(f"  {format_bytes(r['bytes']):>11s}  {r['age_h']:>6.1f}h  {r['path']}")
+        for h in data["held"][:10]:
+            print(f"  HELD {h['reason']}: {h['path']}")
+    elif cmd == "scratch":
+        if "archived_to" in data:
+            print(f"SCRATCH ADOPT [{elapsed_ms}ms]: {data['path']} -> {data['archived_to']}")
+        else:
+            mode = "dry-run" if data["dry_run"] else "applied"
+            print(f"SCRATCH ({mode}) [{elapsed_ms}ms]: {data['reaped_count']} reaped, {data['rescued_count']} rescued, "
+                  f"{data['held_count']} held, {data['active_count']} active, shed {format_bytes(data['shed_bytes'])}")
+            for r in data["reaped"][:20]:
+                print(f"  {r['outcome']:24s} {r['path']}")
+            for r in data["rescued"][:20]:
+                print(f"  RESCUE {r.get('pack')}  <- {r['path']}")
+            for h in data["held"][:20]:
+                print(f"  HOLD {h['reason']}: {h['path']}")
+    elif cmd == "tmp":
+        mode = "dry-run" if data["dry_run"] else "applied"
+        print(f"TMP ({mode}{', pressure' if data['pressure'] else ''}) [{elapsed_ms}ms]: reaped {data['reaped_count']}/"
+              f"{format_bytes(data['reaped_bytes'])}, rescued {data['rescued_count']}/{format_bytes(data['rescued_bytes'])}, "
+              f"held {data['held_count']}/{format_bytes(data['held_bytes'])}  tmpfs {data['tmpfs_used_pct_before']}% -> "
+              f"{data['tmpfs_used_pct_after']}%")
+        for h in data.get("health", []):
+            top = ", ".join(f"{t['name']} {format_bytes(t['bytes'])}" for t in h["top"][:5])
+            ino = "n/a" if h.get("inodes_used_pct") is None else f"{h['inodes_used_pct']}%"
+            print(f"  {h['path']} {h['fstype']} {h['used_pct']}% used, inodes {ino}"
+                  f"{' (truncated)' if h['truncated'] else ''}: {top}")
+        print(f"  held reasons: {data['held_reasons']}  skipped: {data['skipped']}")
     elif cmd == "optimize-audit":
         print(
             f"STORAGE KERNEL AUDIT ({data['engine']}, free={format_bytes(data['df_free_bytes'])}, {elapsed_ms}ms): "
@@ -509,6 +885,25 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
                 f"(logical_reclaimed {format_bytes(data.get('logical_reclaimed_bytes', 0))}, "
                 f"actual_df_delta {data.get('actual_df_delta_bytes', 0):+d} B, backup={data.get('backup_path')})"
             )
+    elif cmd == "capacity":
+        print(
+            f"CAPACITY {data['decision']} [{elapsed_ms}ms]  workers={data['jobs_fit']}/{data['jobs_requested']}  "
+            f"disk={_size(data['free_bytes'])} free (floor {_size(data['floor_bytes'])})  "
+            f"RAM={_size(data['ram_avail_bytes'])} available ({_size(data['ram_budget_bytes'])} after reserves)  "
+            + (f"processors={data['cores_idle']:.1f} idle of {data['cores_total']:g}" if data["cores_total"]
+               else "processors=unknown")
+        )
+        if data["active_jobs"]:
+            print(f"  already claimed by {data['active_jobs']} workers: {_size(data['claimed_disk_bytes'])} disk, "
+                  f"{_size(data['claimed_ram_bytes'])} RAM, {data['claimed_cores']:g} processors")
+        if data["reasons"]:
+            print(f"  {', '.join(data['reasons'])}  shortfall: disk {_size(data['disk_shortfall_bytes'])}, "
+                  f"RAM {_size(data['ram_shortfall_bytes'])}"
+                  + (f", processors {data['cores_shortfall']:g}" if data["cores_shortfall"] else ""))
+        if "replay" in data:
+            r = data["replay"]
+            print(f"  7d host, root disk: {r['samples']} samples, {r['below_floor']} below floor  " +
+                  " ".join(f"{k}={v}" for k, v in r["decisions"].items()))
     elif cmd == "pressure":
         d = data.get("disk", {})
         m = data.get("memory", {})
@@ -516,8 +911,12 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         print(
             f"PRESSURE ({data.get('os')}/{data.get('engine')}) [{elapsed_ms}ms]: "
             f"free={format_bytes(d.get('free_bytes', 0))} | structural={format_bytes(d.get('free_structural_bytes', 0))} "
-            f"| swap_on_disk={format_bytes(m.get('swap_on_disk_bytes', 0))} | vm_alloc={format_bytes(v.get('total_allocated_bytes', 0))}"
+            f"| RAM={_size(m.get('mem_avail_bytes'))}/{_size(m.get('mem_total_bytes'))} ({m.get('mem_source') or 'unknown'}) "
+            f"| swap_on_disk={_size(m.get('swap_on_disk_bytes'))} | vm_alloc={_size(v.get('total_allocated_bytes'))}"
         )
+        print(f"  {_cores(data['cpu'])}")
+        for probe, error in m.get("probe_errors", {}).items():
+            print(f"  {probe}: {error}")
         for act in data.get("actions", []):
             print(f"  [{act['severity']:8s}] {act['summary']}")
             print(f"             Cmd: {act['command']}")
@@ -525,7 +924,7 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         print(
             f"HEARTBEAT ({data.get('node')}, {data.get('role')}, {data.get('os')}/{data.get('fs')}) [{elapsed_ms}ms]: "
             f"free={data['disk']['free_gb']:.1f}G struct={data['disk']['free_struct_gb']:.1f}G "
-            f"floor={data['disk']['floor_gb']:.0f}G burn7d={data['burn']['gbpd_7d']:.2f}G/d ttf={'learning' if data['burn']['days_to_floor'] < 0 else format(data['burn']['days_to_floor'], '.1f') + 'd'}"
+            f"floor={data['disk']['floor_gb']:.0f}G burn7d={_burn_text(data['burn'])} ttf={'learning' if data['burn']['days_to_floor'] < 0 else format(data['burn']['days_to_floor'], '.1f') + 'd'}"
         )
     elif cmd == "fleet":
         if "html" in data:
@@ -538,11 +937,30 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
                     state = "NOT ENROLLED" if n.get("status") == "not-enrolled" else f"OFFLINE ({n.get('status')})"
                     print(f"  {n.get('node','?'):12s}  {state}")
                 else:
+                    if hb.get("v") == 2:
+                        print(f"  {n['node']} {STATES[hb['state']]} free={hb['free_mib']} MiB")
+                        continue
                     print(
                         f"  {hb['node']:12s}  {hb['role']:17s}  free={hb['disk']['free_gb']:5.1f}G "
                         f"(struct={hb['disk']['free_struct_gb']:5.1f}G, floor={hb['disk']['floor_gb']:.0f}G)  "
-                        f"burn={hb['burn']['gbpd_7d']:4.2f}G/d  ttf={'learning' if hb['burn']['days_to_floor'] < 0 else format(hb['burn']['days_to_floor'], '5.1f') + 'd'}  p1={hb['ap']['p1']}"
+                        f"burn={_burn_text(hb['burn'])}  ttf={'learning' if hb['burn']['days_to_floor'] < 0 else format(hb['burn']['days_to_floor'], '5.1f') + 'd'}  p1={hb['ap']['p1']}"
                     )
+    elif cmd == "duplicate-repos":
+        dups = data.get("duplicate_clones", [])
+        rogues = data.get("rogue_primary_worktrees", [])
+        empties = data.get("empty_worktree_dirs", [])
+        print(
+            f"DUPLICATE-REPOS ({data.get('mode', 'check')}) [{elapsed_ms}ms]: "
+            f"duplicate_clones={len(dups)} rogue_primary_worktrees={len(rogues)} "
+            f"empty_dirs={len(empties)}"
+        )
+        for d in dups:
+            paths = ", ".join(c["path"] for c in d.get("clones", []))
+            print(f"  [DUP-CLONE] {d['remote']} ({d['count']}x): {paths}")
+        for r in rogues[:10]:
+            print(f"  [ROGUE-WT ] {r}")
+        if data.get("pruned_empty_dirs"):
+            print(f"  Applied: removed {len(data['pruned_empty_dirs'])} empty dir(s)")
     else:
         print(f"{cmd.upper()} [{elapsed_ms}ms]: {data}")
     for hint in hints:
@@ -567,13 +985,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"siso-disk {VERSION}")
 
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor", parents=[common], help="1-second storage and metadata health audit")
+    sub.add_parser("doctor", parents=[common], help="Storage and metadata health audit, with a one-second processor reading")
 
     p_scan = sub.add_parser("scan", parents=[common], help="Read-only index scan into local SQLite")
     p_scan.add_argument("--budget", type=float, default=2.0, help="Seconds per top-level region")
     p_scan.add_argument("--no-worktrees", action="store_true", help="Skip git worktree proofs")
     p_scan.add_argument("--fast", action="store_true", help="Fast bounded hourly scan (<5s, <80 MB RAM)")
     p_scan.add_argument("--no-cache", action="store_true", help="Bypass incremental mtime worktree cache")
+    p_scan.add_argument("--whole", action="store_true",
+                        help="macOS: measure the whole disk in one pass, each byte once, with swap and VM disks. "
+                             "Takes minutes. `guard --apply` does it hourly")
 
     p_top = sub.add_parser("top", parents=[common], help="Top space consumers from latest snapshot")
     p_top.add_argument("--limit", type=int, default=15)
@@ -583,7 +1004,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_blame.add_argument("--limit", type=int, default=15)
 
     sub.add_parser("dirty", parents=[common], help="List L4 worktree blockers and ignored secret traps")
-    sub.add_parser("plan", parents=[common], help="Read-only 6-tier cleanup and hibernation plan")
+    p_plan = sub.add_parser("plan", parents=[common], help="Read-only 6-tier cleanup and hibernation plan")
+    p_plan.add_argument("--min-idle-hours", type=float, default=48.0)
+
+    p_scr = sub.add_parser("scratch", parents=[common], help="INV-24 scratch lifecycle: prove, rescue, quarantine (dry-run by default)")
+    p_scr.add_argument("--apply", action="store_true", help="Write rescue packs and quarantine proven entries")
+    p_scr.add_argument("--max-entries", type=int, default=50)
+    scr_sub = p_scr.add_subparsers(dest="scratch_cmd")
+    p_adopt = scr_sub.add_parser("adopt", parents=[common], help="Move one scratch entry into <house>/_data/archive/YYYY-MM-DD-<slug>/")
+    p_adopt.add_argument("path")
+    p_adopt.add_argument("--archive", action="store_true", required=True,
+                         help="Required: the only adopt mode (move, never delete)")
+
+    p_tmp = sub.add_parser("tmp", parents=[common], help="INV-25 /tmp + /var/tmp health and guarded sweep (dry-run by default)")
+    p_tmp.add_argument("--apply", action="store_true", help="Rescue unknown content, then reap (default is dry-run)")
+    p_tmp.add_argument("--pressure", action="store_true", help="Lowered gates (tmpfs roots only), as the guard does")
 
     p_lease = sub.add_parser("lease", parents=[common], help="Manage multi-owner workspace leases")
     lsub = p_lease.add_subparsers(dest="lease_cmd", required=True)
@@ -624,6 +1059,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec = sub.add_parser("reconcile", parents=[common], help="Reconcile any crashed PENDING/MOVED intents")
     p_rec.add_argument("--min-age", type=int, default=900, help="Minimum intent age in seconds before reconciling (default 900s)")
 
+    sub.add_parser("release-manifest", parents=[common], help="Show the source revision and immutable payload digest")
+    fp = sub.add_parser("fingerprint", parents=[common], help="Attribute unexplained growth since the last five-minute reading")
+    fp.add_argument("--path", default="/")
+    learn = sub.add_parser("learn", parents=[common], help="Preview or apply local per-workload budgets")
+    learn.add_argument("--apply", action="store_true")
+    save = sub.add_parser("preserve", parents=[common], help="Archive tracked changes and explicitly approved untracked files")
+    save.add_argument("path")
+    save.add_argument("--tenant")
+    save.add_argument("--include", action="append", default=[], metavar="FILE")
+    mg = sub.add_parser("move-guard", parents=[common],
+                        help="Read-only: may this estate folder move? Refuses a decision-pinned path or a worktree's git store (exit 4)")
+    mg.add_argument("path")
+    cold = sub.add_parser("offload", parents=[common], help="Verify an L3 contract and quarantine after a restore drill")
+    cold.add_argument("path")
+    cold.add_argument("--apply", action="store_true")
+
     p_ar = sub.add_parser("archive-ref", parents=[common], help="Push verified same-repo refs/archive/* with gitleaks + fetch proof")
     p_ar.add_argument("path")
     p_ar.add_argument("--tenant", required=True)
@@ -638,6 +1089,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--max-lanes", type=int, default=25)
     p_auto.add_argument("--machine", default=None)
     p_auto.add_argument("--no-issues", action="store_true", help="Skip auto-filing local issues")
+
+    p_auto.add_argument("--git-garbage-age-hours", type=float, default=24.0)
+    p_auto.add_argument("--dedupe-budget", type=float, default=300.0, help="Seconds for policy dedupe_groups (0 = off)")
+
+    p_guard = sub.add_parser("guard", parents=[common], help="Hourly floor check: below the floor, run an escalated autopilot cycle")
+    p_guard.add_argument("--floor", type=float, help="Free-space floor in GiB (default by installed profile)")
+    p_guard.add_argument("--apply", action="store_true")
+    p_guard.add_argument("--cooldown-hours", type=float, default=3.0)
+
+    p_uniq = sub.add_parser("unique", parents=[common], help="Clone-aware physical bytes per region (du counts every clone in full)")
+    p_uniq.add_argument("roots", nargs="+")
+    p_uniq.add_argument("--depth", type=int, default=1)
+    p_uniq.add_argument("--min-kib", type=int, default=0, help="Map only files at least this big (smaller count as physical)")
+    p_uniq.add_argument("--budget", type=float, default=600.0)
+    p_uniq.add_argument("--limit", type=int, default=25)
+
+    p_dd = sub.add_parser("dedupe", parents=[common], help="Content-verified clone dedupe of sibling dependency trees (INV-16)")
+    p_dd.add_argument("--members", nargs="*", default=None, help="Lane globs (default: policy dedupe_groups)")
+    p_dd.add_argument("--dirs", nargs="*", default=["node_modules"])
+    p_dd.add_argument("--apply", action="store_true")
+    p_dd.add_argument("--budget", type=float, default=600.0)
+    p_dd.add_argument("--min-kib", type=int, default=4)
+
+    p_fc = sub.add_parser("finished", parents=[common],
+                          help="Working copies whose commit is on the remote with nothing unsaved (dry-run by default)")
+    p_fc.add_argument("--apply", action="store_true", help="Remove them; `undo OP_ID` brings one back")
+
+    p_gg = sub.add_parser("git-garbage", parents=[common], help="Abandoned git tmp_pack/tmp_idx/tmp_obj files under policy git_garbage_roots")
+    p_gg.add_argument("--apply", action="store_true")
+    p_gg.add_argument("--min-age-hours", type=float, default=24.0)
+
+    p_dup = sub.add_parser(
+        "duplicate-repos",
+        parents=[common],
+        help="List duplicate Git clones, linked copies among whole clones, and empty folders",
+    )
+    p_dup.add_argument("--apply", action="store_true", help="Remove the empty folders. Working copies: see `finished`")
 
     sub.add_parser("optimize-audit", parents=[common], help="Audit per-project storage kernels & daily GB multipliers")
 
@@ -673,11 +1161,13 @@ def build_parser() -> argparse.ArgumentParser:
     td.add_argument("--proof", default="")
 
     p_inst = sub.add_parser("install-agent", parents=[common], help="Rebuildable 1-command installer for Linux systemd / macOS LaunchAgents")
-    p_inst.add_argument("--profile", required=True, help="linux-workstation|laptop | mac-server|mini | mac-client|client | linux-vps|vps")
+    p_inst.add_argument("--profile", required=True, help="linux-workstation|laptop | mac-server|mini | mac-client|client | mac-client-local-only | linux-vps|vps")
     p_inst.add_argument("--home", default=None)
     p_inst.add_argument("--no-enable", action="store_true", help="Write unit files without starting timers/LaunchAgents")
     p_inst.add_argument("--stage-only", action="store_true", help="Stage units into ~/.local/state/siso-disk/staged-units without activating")
     p_inst.add_argument("--force-policy", action="store_true", help="Overwrite existing policy.json")
+    p_inst.add_argument("--merge-policy", action="store_true", help="Add new template entries to existing policy.json (never removes; backs up first)")
+    p_inst.add_argument("--refresh-units", action="store_true", help="Only re-render and rewrite scheduler units, then reload changed timers")
     p_inst.add_argument("--dry-run", action="store_true")
 
     p_clone = sub.add_parser("clone-deps", parents=[common], help="Zero-copy CoW dependency clone (Btrfs --reflink=always / APFS clonefile)")
@@ -692,19 +1182,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--apply", action="store_true", help="Apply compaction (default is read-only --check)")
     p_comp.add_argument("--tenant", default="local")
 
-    p_pres = sub.add_parser("pressure", parents=[common], help="RAM, swap, PSI, Lima/Colima VM sparse disk & Docker pressure probe (<1.8s)")
+    budget = argparse.ArgumentParser(add_help=False)
+    budget.add_argument("--task-class", help="Use a named local workload budget")
+    budget.add_argument("--profile", choices=sorted(GUARD_FLOOR_GIB), help="Default disk floor by role")
+    budget.add_argument("--floor", type=float, help="Override disk floor in GiB")
+    budget.add_argument("--jobs", type=int, default=1, help="Concurrent workers requested")
+    budget.add_argument("--disk-gib", type=float, default=0, help="Peak incremental disk use per worker")
+    budget.add_argument("--ram-gib", type=float, default=0, help="Peak RAM per worker (10%% of effective memory kept in reserve)")
+    budget.add_argument("--cores", type=float, help="Processors per worker, 0.1 and up. What you state wins over what was "
+                        "learned: state it for work in virtual machines or databases started as daemons, which is never "
+                        "measured. Left out, the learned --task-class level applies, or else processors do not decide")
+    budget.add_argument("--path", default=".", help="Existing target on the worker filesystem (default current directory)")
+    cap = sub.add_parser("capacity", parents=[common, budget], help="Check disk, RAM and processors before a fan-out (exit 3 unless the full request fits)")
+    cap.add_argument("--replay", action="store_true", help="Also replay 7 days of local host RAM and root disk observations")
+    run = sub.add_parser("run", parents=[budget], help="Claim peak disk, RAM and processors across cooperating jobs, then exec -- COMMAND")
+    run.add_argument("--track", action="store_true", default=os.environ.get("SISO_DISK_TRACK") == "1",
+                     help="Measure the run and learn from it. Its processors are free again when COMMAND ends. Without this, "
+                          "anything it leaves running keeps them until that ends too")
+    run.add_argument("--policy", default=argparse.SUPPRESS)
+    run.add_argument("--state-db", default=argparse.SUPPRESS)
+    run.add_argument("argv", nargs=argparse.REMAINDER, help="-- COMMAND [ARG ...]")
+
+    sub.add_parser("wait", help="Wait in front of a test run or build until its memory fits, at most 45 seconds, then claim it")
+
+    p_pres = sub.add_parser("pressure", parents=[common], help="Processor, RAM, swap, PSI, Lima/Colima VM sparse disk & Docker pressure probe (<1.8s)")
     p_pres.add_argument("--deep", action="store_true", help="Include Docker system df")
 
     p_hb = sub.add_parser("heartbeat", parents=[common], help="Emit strictly sanitized <=1 KB node heartbeat + burn-rate metrics")
+    p_hb.add_argument("--strict-numeric", action="store_true", help="Emit only the small integer-only v2 object")
     p_hb.add_argument("--node", default="n0", help="Opaque node ID (<=16 chars, [a-z0-9_-], never hostname/tenant)")
     p_hb.add_argument("--role", default=None, help="linux-workstation | mac-server | mac-client | linux-vps")
-    p_hb.add_argument("--floor", type=float, default=23.0, help="Free disk floor in GiB (default 23.0)")
+    p_hb.add_argument("--floor", type=float, help="Free disk floor in GiB (default by role)")
     p_hb.add_argument("--no-record", action="store_true", help="Do not append sample to history.jsonl")
 
     p_fl = sub.add_parser("fleet", parents=[common], help="Collect multi-machine fleet telemetry and optional T3-native HTML dashboard")
     p_fl.add_argument("--config", default=None, help="Path to fleet.json node roster")
     p_fl.add_argument("--html", action="store_true", help="Emit T3 Code html_render-compliant dashboard HTML")
     p_fl.add_argument("--out", default=None, help="Write HTML or JSON output to file path")
+    p_fl.add_argument("--notify-below", type=float, metavar="GB", help="Show a desktop notice for every machine with less free space than this")
     return parser
 
 
@@ -712,13 +1227,29 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     parser = build_parser()
     args = parser.parse_args(argv)
-    policy = Policy.load(args.policy)
+    try:
+        policy = Policy.load(args.policy)
+    except (ValueError, OSError):
+        if args.command != "heartbeat":
+            print("REFUSED: invalid policy")
+        return 2
     db_path = args.db or default_state_db()
     state_db = args.state_db or default_lease_db()
     init_db(db_path).close() if args.command == "scan" else None
 
     try:
         hints: list[str] = []
+        code = 0
+        # One signed measurement per applied window. Autopilot and cold purges own their windows.
+        measures = {"dedupe": "deduped_bytes", "git-garbage": "reclaimed_bytes", "scratch": "reclaimed_bytes",
+                    "tmp": "reaped_bytes", "hibernate": "reclaimed_bytes", "clone-deps": "logical_bytes",
+                    "compact-sqlite": "logical_reclaimed_bytes"}
+        measured = args.command in measures and (getattr(args, "apply", False) or
+                   (args.command in ("clone-deps", "hibernate") and not args.dry_run))
+        if measured:
+            target = args.dst if args.command == "clone-deps" else (
+                args.path if args.command in ("hibernate", "compact-sqlite") else "/")
+            before = os.statvfs(target)
         if args.command == "doctor":
             data, hints = _cmd_doctor(policy, db_path)
         elif args.command == "scan":
@@ -729,15 +1260,43 @@ def main(argv: list[str] | None = None) -> int:
                 scan_worktrees=not args.no_worktrees,
                 fast=args.fast,
                 use_cache=not args.no_cache,
+                whole=args.whole,
             )
         elif args.command == "top":
             data, hints = _cmd_top(db_path, args.limit)
         elif args.command == "blame":
-            data, hints = _cmd_blame(db_path, args.since, args.limit)
+            data, hints = _cmd_blame(db_path, args.since, args.limit, policy)
         elif args.command == "dirty":
             data, hints = _cmd_dirty(db_path)
         elif args.command == "plan":
-            data, hints = _cmd_plan(db_path)
+            data, hints = _cmd_plan(db_path, policy=policy, min_idle_hours=args.min_idle_hours)
+        elif args.command == "scratch":
+            store = LeaseStore(state_db)
+            if getattr(args, "scratch_cmd", None) == "adopt":
+                with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                    data = adopt_scratch(args.path, policy, store, archive=args.archive)
+            else:
+                if args.apply and policy.policy_source == "builtin-default":
+                    raise SafetyRefusal("refused scratch --apply without an explicit policy.json", 2)
+                with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                    data = sweep_scratch(policy, store, apply=args.apply, max_entries=args.max_entries)
+        elif args.command == "tmp":
+            if args.apply and policy.policy_source == "builtin-default":
+                raise SafetyRefusal("refused tmp --apply without an explicit policy.json", 2)
+            store = LeaseStore(state_db)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                browser_reap = reap_orphaned_headless_browsers(store=store, min_age_s=600, dry_run=not args.apply)
+                data = sweep_tmp(policy, store, apply=args.apply, pressure=args.pressure)
+            if browser_reap["detected_count"] > 0:
+                data["orphaned_browsers"] = browser_reap
+            data["health"] = []
+            for tp in policy.tmp_roots:
+                try:
+                    data["health"].append(tmpfs_health(tp))
+                except OSError:
+                    continue
+            if not policy.tmp_roots:
+                hints.append("No tmp_roots in policy: nothing is swept. Add them (see install-agent template).")
         elif args.command == "lease":
             store = LeaseStore(state_db)
             if args.lease_cmd == "acquire":
@@ -763,7 +1322,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "undo":
             store = LeaseStore(state_db)
             with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-                data = undo_quarantine(args.op_id, store)
+                intent = store.get_intent(args.op_id) or {}
+                bring_back = finished.bring_back if intent.get("action") == finished.ACTION else undo_quarantine
+                data = bring_back(args.op_id, store)
         elif args.command == "purge":
             store = LeaseStore(state_db)
             with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
@@ -772,9 +1333,33 @@ def main(argv: list[str] | None = None) -> int:
             store = LeaseStore(state_db)
             with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
                 data = {"reconciled": store.reconcile_crashed_intents(min_age_s=args.min_age)}
+        elif args.command == "release-manifest":
+            data = release.manifest()
+            if args.json:
+                print(json.dumps(data, sort_keys=True, separators=(",", ":")))
+                return 0
+        elif args.command == "fingerprint":
+            data = fingerprint.fingerprint(policy, args.path, state_db)
+        elif args.command == "learn":
+            data = telemetry.learn(policy.tenant, args.apply, state_db=state_db)
+        elif args.command == "move-guard":
+            from disk_os import move_guard
+            verdict = move_guard.check(args.path)
+            data = verdict.as_dict()
+            code = 0 if verdict.ok else 4
+        elif args.command == "offload":
+            store = LeaseStore(state_db)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = tiering.offload(args.path, policy, store, args.apply)
+        elif args.command == "preserve":
+            tenant = args.tenant or policy.tenant
+            if tenant == "default":
+                from disk_os.scratch import house_for_path, house_label
+                tenant = house_label(house_for_path(os.path.realpath(args.path)))
+            data = preserve(args.path, policy, LeaseStore(state_db), tenant, args.include)
         elif args.command == "archive-ref":
             store = LeaseStore(state_db)
-            data = archive_git_ref(args.path, store, tenant=args.tenant, remote=args.remote, slug=args.slug)
+            data = archive_git_ref(args.path, store, tenant=args.tenant, remote=args.remote, slug=args.slug, policy=policy)
         elif args.command == "autopilot":
             store = LeaseStore(state_db)
             data = run_autopilot(
@@ -787,7 +1372,85 @@ def main(argv: list[str] | None = None) -> int:
                 max_lanes_per_run=args.max_lanes,
                 machine=args.machine,
                 file_issues=not args.no_issues,
+                git_garbage_age_hours=args.git_garbage_age_hours,
+                dedupe_budget_s=args.dedupe_budget,
             )
+        elif args.command == "guard":
+            profile = installed_profile()
+            floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
+            gib_bytes(floor)
+            store = LeaseStore(state_db)
+            lines = tuple(int(float(gib) * 1024**3) for gib in (floor, policy.alarm.get("below_gib", 0)))
+            # Clean first. The survey reads the whole disk, and on a crowded machine that once took over half an hour.
+            # When free space falls meanwhile, the survey stops and the guard starts over.
+            for _ in range(3):
+                data = run_guard(
+                    policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
+                    index_db_path=db_path,
+                )
+                if args.apply:
+                    left = detect_engine("/").fs_health("/").df_free_bytes
+                    data["alarm"] = sound_alarm(policy, store, left, holders_in_words(db_path, policy, store))
+                snapshot = refresh_snapshot(policy, db_path, lines=lines) if args.apply else {"taken": False}
+                if not snapshot.get("space_fell"):
+                    break
+            if snapshot["taken"]:
+                data["big_folders"] = report_big_folders(db_path, policy, store)
+            data["snapshot"] = snapshot
+            if snapshot.get("error"):
+                hints.append(f"No snapshot this time: {snapshot['error']}")
+            # An external scan owns the index, so the installer omits the built-in scan + heartbeat pair.
+            # Use the existing hourly guard even during cooldown.
+            if args.apply and profile == "mac-server" and external_scan(os.path.expanduser("~")):
+                try:
+                    hb = build_heartbeat(policy, role=profile, floor_gb=floor, index_db_path=db_path)
+                    data["heartbeat_ts"] = hb["ts"]
+                except (OSError, ValueError, sqlite3.Error):
+                    data["heartbeat_error"] = "unavailable"
+                    hints.append("Guard completed. Check local heartbeat storage and retry siso-disk heartbeat.")
+            if data.get("autopilot", {}).get("dedupe_deferred_for"):
+                hints.append("Dedupe deferred. Check siso-disk pressure before the next cycle.")
+        elif args.command == "unique":
+            data = unique_usage(
+                args.roots, depth=args.depth, min_bytes=args.min_kib * 1024, budget_s=args.budget
+            )
+            data["regions"] = data["regions"][: args.limit]
+        elif args.command == "dedupe":
+            store = LeaseStore(state_db)
+            lock = os.path.join(os.path.dirname(store.db_path), "run.lock")
+            free_before = detect_engine("/").fs_health("/").df_free_bytes
+            if args.apply and policy.policy_source == "builtin-default":
+                raise SafetyRefusal("refused dedupe --apply without an explicit policy.json", 2)
+            with run_lock(lock):
+                if args.members:
+                    data = dedupe_group(
+                        args.members, policy, dep_dirs=tuple(args.dirs), apply=args.apply,
+                        min_bytes=args.min_kib * 1024, budget_s=args.budget,
+                    )
+                else:
+                    data = dedupe_policy_groups(policy, apply=args.apply, budget_s=args.budget)
+            data["free_delta_bytes"] = detect_engine("/").fs_health("/").df_free_bytes - free_before
+        elif args.command == "finished":
+            store = LeaseStore(state_db)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = sweep_finished(policy, store, args.apply)
+            if not data["enabled"]:
+                hints.append("Set `finished_copies` in the policy to switch this on.")
+        elif args.command == "git-garbage":
+            store = LeaseStore(state_db)
+            if args.apply and policy.policy_source == "builtin-default":
+                raise SafetyRefusal("refused git-garbage --apply without an explicit policy.json", 2)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = prune_git_garbage(policy, store, min_age_hours=args.min_age_hours, dry_run=not args.apply)
+        elif args.command == "duplicate-repos":
+            if args.apply and policy.policy_source == "builtin-default":
+                raise SafetyRefusal("refused duplicate-repos --apply without an explicit policy.json", 2)
+            if args.apply:
+                store = LeaseStore(state_db)
+                with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                    data = audit_duplicate_repos(policy, apply=True)
+            else:
+                data = audit_duplicate_repos(policy)
         elif args.command == "optimize-audit":
             data = optimize_audit(policy)
         elif args.command == "issue":
@@ -823,6 +1486,8 @@ def main(argv: list[str] | None = None) -> int:
                 stage_only=args.stage_only,
                 overwrite_policy=args.force_policy,
                 dry_run=args.dry_run,
+                merge_existing_policy=args.merge_policy,
+                refresh_units=args.refresh_units,
             )
         elif args.command == "clone-deps":
             data = clone_deps(
@@ -835,22 +1500,53 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "compact-sqlite":
             store = LeaseStore(state_db) if args.apply else None
             data = compact_sqlite(args.path, policy=policy, store=store, apply=args.apply, tenant=args.tenant)
+        elif args.command in ("capacity", "run"):
+            profile = args.profile or installed_profile()
+            floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
+            disk, ram = gib_bytes(args.disk_gib), gib_bytes(args.ram_gib)
+            millicores = 0 if args.cores is None else thousandths(args.cores)
+            key = None
+            if args.task_class or getattr(args, "track", False):
+                task = args.task_class or (os.path.basename(args.argv[1]) if len(args.argv) > 1 else "default")
+                key = telemetry.workload_key(policy.tenant, profile, args.path, task)
+                budgets = telemetry.learned(key, state_db)
+                if budgets:
+                    disk = max(disk, math.ceil(budgets[0] * telemetry.MIB))
+                    ram = max(ram, math.ceil(budgets[1] * telemetry.MIB))
+                if args.task_class and args.cores is None:
+                    cores = telemetry.recent(key, state_db)[0]
+                    millicores = thousandths(cores) if cores else 0
+            job = Workload(args.jobs, disk, ram, gib_bytes(floor), millicores)
+            if args.command == "run":
+                if args.json or args.argv[:1] != ["--"]:
+                    raise ValueError("run requires -- COMMAND and passes through command output without --json")
+                return run_budgeted(job, args.path, args.argv[1:], track_key=key if args.track else None, state_db=state_db)
+            data = capacity(job, args.path, args.replay)
+            if data["decision"] != "ready":
+                code = 3
+                hints.append("Reduce concurrency or defer and recheck. Inspect pressure for RAM and processors, and blame for disk growth.")
         elif args.command == "pressure":
             data = collect_pressure(deep=args.deep)
         elif args.command == "heartbeat":
-            store = LeaseStore(state_db)
+            if args.floor is not None:
+                gib_bytes(args.floor)
             data = build_heartbeat(
                 policy,
-                store=store,
                 node_id=args.node,
-                role=args.role,
+                role=args.role or installed_profile(),
                 floor_gb=args.floor,
                 record_history=not args.no_record,
+                strict_numeric=args.strict_numeric,
                 index_db_path=db_path,
             )
+            if data.get("v") == 2:
+                print(json.dumps(data, separators=(",", ":")))
+                return 0
         elif args.command == "fleet":
             store = LeaseStore(state_db)
             fl = collect_fleet(policy, store=store, fleet_config_path=args.config)
+            if args.notify_below:
+                hints += notify_low_disks(fl, args.notify_below, node_labels(args.config), default_notice_path(), time.time())
             if args.html:
                 rendered = render_fleet_html(fl)
                 if args.out:
@@ -864,7 +1560,16 @@ def main(argv: list[str] | None = None) -> int:
                 data = fl
         else:
             return 2
-    except (SafetyRefusal, LeaseError, ArchiveError, FsOpError, KeyError, ValueError) as exc:
+        if measured and measures[args.command] in data:
+            after = os.statvfs(target)
+            delta = after.f_frsize * after.f_bavail - before.f_frsize * before.f_bavail
+            data.update(telemetry.disposition(policy.tenant, args.command, target,
+                        data[measures[args.command]], 0, delta, state_db))
+    except (SafetyRefusal, LeaseError, ArchiveError, FsOpError, KeyError, ValueError, OSError,
+            sqlite3.Error, subprocess.SubprocessError) as exc:
+        if args.command == "heartbeat" and (args.strict_numeric or
+                LOCAL_ONLY in (args.role, installed_profile(), policy.profile)):
+            return 2
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         code = getattr(exc, "exit_code", 2)
         if args.json:
@@ -875,7 +1580,7 @@ def main(argv: list[str] | None = None) -> int:
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     if args.json:
-        print(dump_json_envelope(True, elapsed_ms, data, hints))
+        print(dump_json_envelope(code == 0, elapsed_ms, data, hints))
     else:
         _print_human(args.command, data, hints, elapsed_ms)
-    return 0
+    return code

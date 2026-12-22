@@ -16,7 +16,7 @@ Managed via `siso-disk task list|add|done` (machine-local) and tracked here for 
 | **P2** | `VLT-01` | Cold Storage | Scheduled weekly pure-tenant offload for `>14d` cold archives (`>500 MiB`, no `VAULT-RECEIPT.md`) | Verified `restic check` + restore diff + receipt committed before local blob swap |
 | **P2** | `CI-01` | CI Workers | Bound CI worker clone caches (`siso-ci-work`, `actions-runner/_work`) via post-job workspace hibernation | CI clones stay `<6 GiB` steady-state without breaking build cache warmth |
 | **P2** | `OBS-01` | Telemetry | Fleet rollup summary (`autopilot-runs.jsonl` + `issues.jsonl` across machines) | Single JSON report showing 30-day free-space trend, reclaimed GiB, and open alerts per host |
-| **P1** | `OBS-02` | Telemetry | `top`/autopilot report represented/exclusive bytes (btdu-style sampling) beside apparent (`iss_0025`) | Reclaim estimates within 20% of the df delta on a reflink-heavy host |
+| **DONE v2.6** | `OBS-02` | Telemetry | `siso-disk unique` physical (first-extent keyed) vs apparent bytes (`iss_0025`, `iss_0032`) | Reclaim estimates within 20% of the df delta on a reflink-heavy host |
 | **P1** | `KRN-04` | Local SQLite DBs | Audit `<UNREACHABLE>` extents on CoW DBs and run online `btrfs filesystem defragment` (`iss_0026`) | A watched DB's dead extents stay < 10% of its size |
 | **P2** | `CTR-01` | Containers | L1 `docker builder prune --filter until=72h`; report stale images/containers (`iss_0027`) | Build cache with zero users never exceeds 2 GiB for > 3 days |
 

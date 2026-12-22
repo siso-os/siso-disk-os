@@ -1,6 +1,8 @@
 """FLEET-100X R1: the page says STALE, learning, old version and not enrolled instead of a green guess."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import sys
@@ -10,6 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from disk_os.cli import _print_human
 from disk_os.fleet_plane import (
     VERSION,
     _next_action_for_hb,
@@ -49,6 +52,45 @@ def _page(*hbs: dict, extra: list | None = None) -> str:
 
 
 class FleetStatesTests(unittest.TestCase):
+    def _burn(self, points: list[tuple[int, float]], free: float = 47.0) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = os.path.join(tmp, "history.jsonl")
+            now = int(time.time())
+            with open(hp, "w", encoding="utf-8") as fh:
+                for hours, gib in points:
+                    fh.write(json.dumps({"ts": now - hours * 3600, "free_gb": gib}) + "\n")
+            return compute_burn_metrics(free_gb=free, floor_gb=23.0, history_path=hp)
+
+    def test_sparse_breach_is_real_but_the_rate_is_still_learning(self) -> None:
+        burn = self._burn([(i, 10.0 + i) for i in range(5)], free=10.0)
+        self.assertEqual(burn["days_to_floor"], 0.0)
+        self.assertEqual(burn["gbpd_7d"], -1.0)
+        hb = _hb(disk__free_gb=10.0)
+        hb["burn"] = {k: burn[k] for k in hb["burn"]}
+        self.assertTrue(validate_heartbeat(hb)[0])
+        page = _page(hb)
+        self.assertIn("BREACH", page)
+        self.assertIn("BURN: LEARNING", page)
+        self.assertNotIn("GiB/d", page)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            _print_human("heartbeat", hb, [], 1)
+            _print_human("fleet", {"nodes": [{"heartbeat": hb}]}, [], 1)
+        self.assertIn("burn7d=learning", output.getvalue())
+        self.assertIn("burn=learning", output.getvalue())
+        self.assertNotIn("-1.00G/d", output.getvalue())
+
+    def test_rate_support_is_per_window_and_ignores_isolated_readings(self) -> None:
+        # Five contiguous points and an orphan do not supply six usable observations.
+        sparse = self._burn([(20, 55.0)] + [(i, 47.0 + i) for i in range(5)])
+        self.assertEqual(sparse["days_to_floor"], -1.0)
+        # Two recent readings imply 120 GiB/day but cannot override a supported weekly estimate.
+        week = [(i, 47.0 + i / 4) for i in range(25, 38, 2)]
+        burn = self._burn(week + [(1, 52.0), (0, 47.0)])
+        self.assertEqual((burn["gbpd_24h"], burn["gbpd_7d"], burn["days_to_floor"]), (-1.0, 6.0, 4.0))
+        flat = self._burn([(i, 47.0) for i in (12, 10, 8, 6, 3, 0)])
+        self.assertEqual((flat["gbpd_24h"], flat["days_to_floor"]), (0.0, 999.0))
+
     def test_one_sample_is_learning_not_999_days(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             hp = os.path.join(tmp, "history.jsonl")
