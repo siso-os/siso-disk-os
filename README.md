@@ -130,6 +130,10 @@ Use `autopilot` for a preview. Its logical size is the sum of candidate file siz
 measure over the last 24 hours. A missing measurement is unknown. Under RAM pressure automatic dedupe waits until
 the next cycle. Disk OS never kills a process to release memory.
 
+A clean-up also merges small git packs where git's own tidying is off (`gc.auto=0`) and 50 or more have piled up.
+Partial clones pile them up fast: asked about a commit it lacks, git downloads that commit's whole history again. A
+script that asks about many commits should set `GIT_NO_LAZY_FETCH=1`. Preview with `siso-disk git-garbage`.
+
 The `phases` object in a maintenance summary reports elapsed milliseconds and signed root free-space movement per
 stage. Use these observations to identify expensive stages. Concurrent writes count toward the movement, so it cannot
 establish which process caused a change. A missing sample makes the two neighbouring changes unknown.

@@ -45,6 +45,7 @@ from disk_os.mutator import (
     quarantine_worktree,
     undo_quarantine,
 )
+from disk_os.packs import merge_small_packs
 from disk_os.policy import Policy
 from disk_os.pressure import collect_cpu, collect_pressure
 from disk_os.scratch import adopt_scratch, discover_scratch_entries, sweep_scratch
@@ -807,6 +808,9 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             print(f"  {format_bytes(r['bytes']):>11s}  {r['age_h']:>6.1f}h  {r['path']}")
         for h in data["held"][:10]:
             print(f"  HELD {h['reason']}: {h['path']}")
+        for r in data["packs"]["repos"]:
+            done = f"{r['packs_after']} left, {format_bytes(r['freed_bytes'])} freed" if "packs_after" in r else "to merge"
+            print(f"  {r['packs']} small packs, {format_bytes(r['bytes'])}: {done}  {r['path']}  {r.get('error', '')}".rstrip())
     elif cmd == "scratch":
         if "archived_to" in data:
             print(f"SCRATCH ADOPT [{elapsed_ms}ms]: {data['path']} -> {data['archived_to']}")
@@ -1116,7 +1120,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Working copies whose commit is on the remote with nothing unsaved (dry-run by default)")
     p_fc.add_argument("--apply", action="store_true", help="Remove them; `undo OP_ID` brings one back")
 
-    p_gg = sub.add_parser("git-garbage", parents=[common], help="Abandoned git tmp_pack/tmp_idx/tmp_obj files under policy git_garbage_roots")
+    p_gg = sub.add_parser("git-garbage", parents=[common], help="Abandoned git temp files, and many small packs to merge, under policy git_garbage_roots")
     p_gg.add_argument("--apply", action="store_true")
     p_gg.add_argument("--min-age-hours", type=float, default=24.0)
 
@@ -1442,6 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SafetyRefusal("refused git-garbage --apply without an explicit policy.json", 2)
             with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
                 data = prune_git_garbage(policy, store, min_age_hours=args.min_age_hours, dry_run=not args.apply)
+                data["packs"] = merge_small_packs(policy, store, dry_run=not args.apply)
         elif args.command == "duplicate-repos":
             if args.apply and policy.policy_source == "builtin-default":
                 raise SafetyRefusal("refused duplicate-repos --apply without an explicit policy.json", 2)
