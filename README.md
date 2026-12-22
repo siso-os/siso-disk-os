@@ -150,7 +150,7 @@ the rollback. With no readable DECISIONS.md (`SISO_MOVE_GUARD_DECISIONS`, the re
 Every safety invariant ([`INVARIANTS.md`](./INVARIANTS.md), `INV-01`–`INV-23`) is backed by real-filesystem adversarial tests (including loopback Btrfs subvolumes, `openat2` symlink/TOCTOU refusal, crash reconciliation, live `gitleaks` history scanning, and byte-identical Restic restore drills):
 
 ```bash
-agents/harness/disk-os/bin/check-all
+python3 -m unittest discover -s tests
 ```
 
 See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for module boundaries and [`ITERATION-PLAYBOOK.md`](./ITERATION-PLAYBOOK.md) for the multi-model adversarial iteration workflow.
