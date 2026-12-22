@@ -109,6 +109,12 @@ def _backdate(path: str, hours: float) -> None:
 
 
 class V22AutopilotFleetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # macOS's own temporary folder is reached through a link. A policy file has its links resolved; one made here has not.
+        real = mock.patch.object(tempfile, "tempdir", os.path.realpath(tempfile.gettempdir()))
+        real.start()
+        self.addCleanup(real.stop)
+
     def test_v22_fast_scan_and_mtime_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, wt = _make_repo_and_worktree(tmp, "cache-lane")
