@@ -50,7 +50,6 @@ siso-disk install-agent --profile linux-workstation   # or mac-server | mac-clie
 siso-disk issue list
 siso-disk task list
 ```
-```
 
 ## Safety Invariants & Verification
 
@@ -65,3 +64,9 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for module boundaries and [`ITERATION
 ## License
 
 MIT — see [`LICENSE`](./LICENSE).
+
+<!-- siso-os:ask -->
+---
+
+Want this set up for your business? [Talk to us](https://www.sisolabs.space/book-demo/?for=software&from=siso-disk-os)
+<!-- /siso-os:ask -->
