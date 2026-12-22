@@ -993,8 +993,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--fast", action="store_true", help="Fast bounded hourly scan (<5s, <80 MB RAM)")
     p_scan.add_argument("--no-cache", action="store_true", help="Bypass incremental mtime worktree cache")
     p_scan.add_argument("--whole", action="store_true",
-                        help="macOS: measure the whole disk in one pass, each byte once, with swap and VM disks. "
-                             "Takes minutes. `guard --apply` does it hourly")
+                        help="Measure the whole disk in one pass, each byte once. macOS: with swap and VM disks. "
+                             "Linux: the home folder. Takes minutes. `guard --apply` does it hourly")
 
     p_top = sub.add_parser("top", parents=[common], help="Top space consumers from latest snapshot")
     p_top.add_argument("--limit", type=int, default=15)

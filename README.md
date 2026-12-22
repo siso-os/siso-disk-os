@@ -45,7 +45,7 @@ siso-disk scan
 # 3. Query consumers, growth deltas, L4 blockers, and per-project storage kernels
 siso-disk top --limit 15
 siso-disk blame --since 24h
-siso-disk scan --fast --whole   # macOS: the whole disk in one pass; the guard does it hourly
+siso-disk scan --fast --whole   # the whole disk in one pass (Linux: the home folder); the guard does it hourly
 siso-disk blame --since 3h      # every change in free space, and what it cannot explain
 siso-disk dirty
 siso-disk optimize-audit

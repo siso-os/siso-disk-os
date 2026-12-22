@@ -41,7 +41,9 @@
     z-index: 10;
   }
   .nav { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+  .name { display: flex; align-items: center; gap: 2px; min-width: 0; }
   .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 10px; color: var(--fg); }
+  .cmd { color: var(--muted); font-weight: 400; }
   .dot { width: 9px; height: 9px; border-radius: 999px; background: var(--green); box-shadow: 0 0 12px var(--green); }
   .nav-links { display: flex; gap: 18px; font-size: 13px; align-items: center; }
   .btn {
@@ -112,13 +114,16 @@
   @media (max-width: 760px) {
     .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid-3 { grid-template-columns: 1fr; }
+    .cmd, .nav-links a:not(.btn) { display: none; }
+    .nav-links .btn { min-height: 44px; }
+    table { display: block; overflow-x: auto; }
   }
 </style>
 </head>
 <body>
 <header>
   <div class="wrap nav">
-    <a class="brand" href="/"><span class="dot"></span> SISO Disk OS <span style="color:var(--muted);font-weight:400;">/ siso-disk</span></a>
+    <div class="name"><a class="brand" href="/"><span class="dot"></span> SISO Disk OS <span class="cmd">/ siso-disk</span></a><labs-menu></labs-menu></div>
     <div class="nav-links">
       <a href="#safety">6-Tier Safety</a>
       <a href="#architecture">Architecture</a>
@@ -245,5 +250,7 @@ git clone https://github.com/siso-os/siso-disk-os.git ~/.local/share/siso-disk
   <div><strong>SISO Disk OS</strong> &middot; MIT License &middot; Part of <a href="https://www.sisolabs.space/agent-base/">SISO OS / Agent Base</a></div>
   <div><a href="https://github.com/siso-os/siso-disk-os">github.com/siso-os/siso-disk-os</a> &middot; <a href="https://github.com/siso-os/siso-disk-os/issues">Issues</a></div>
 </footer>
+<labs-footer></labs-footer>
+<script defer src="https://agents.sisolabs.space/frame/labs.js"></script>
 </body>
 </html>
