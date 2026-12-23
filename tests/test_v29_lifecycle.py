@@ -18,7 +18,7 @@ import time
 import unittest
 from unittest import mock
 
-from disk_os import fleet
+from disk_os import fleet, fs_ops
 from disk_os import scratch as scratch_mod
 from disk_os.autopilot import _worktree_newest_activity, run_autopilot, run_guard
 from disk_os.cli import _cmd_doctor, _cmd_plan, main
@@ -50,6 +50,17 @@ def write(path: str, data: str | bytes = "x") -> str:
     with open(path, "wb" if isinstance(data, bytes) else "w") as fh:
         fh.write(data)
     return path
+
+
+@contextlib.contextmanager
+def inside(folder: str):
+    """contextlib.chdir, which Python 3.9 does not have."""
+    back = os.getcwd()
+    os.chdir(folder)
+    try:
+        yield
+    finally:
+        os.chdir(back)
 
 
 def age(path: str, hours: float) -> None:
@@ -541,14 +552,14 @@ class TmpTests(V29Base):
         srv = socket.socket(socket.AF_UNIX)
         self.addCleanup(srv.close)
         # AF_UNIX limits the address even when the temp root is deep in a checkout.
-        with contextlib.chdir(sock_dir):
+        with inside(sock_dir):
             srv.bind("agent.sock")
         os.makedirs(os.path.join(self.troot, "fx-Fifo22"))
         os.mkfifo(os.path.join(self.troot, "fx-Fifo22", "pipe"))
         mapped = write(os.path.join(self.troot, "fx-Maps33", "lib.bin"), b"m" * 4096)
         top_sock = socket.socket(socket.AF_UNIX)
         self.addCleanup(top_sock.close)
-        with contextlib.chdir(self.troot):
+        with inside(self.troot):
             top_sock.bind("fx-Top44")
         write(os.path.join(self.troot, "fx-Gone55", "node_modules", "a.js"), "regenerable")
         write(os.path.join(self.troot, "fx-Gone55", "empty.txt"), "")
@@ -689,6 +700,26 @@ class OpsTests(V29Base):
         self.assertEqual(third["action"], "cooldown")
         self.assertEqual(third["tmp"]["action"], "tmp-pressure-sweep")
         self.assertFalse(os.path.exists(e2))
+
+    def test_a_folder_with_read_only_folders_goes_and_what_a_link_in_it_points_at_stays_as_it_was(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            made, outside = os.path.join(tmp, "made"), os.path.join(tmp, "outside")
+            os.makedirs(os.path.join(made, "release", "bin"))
+            os.makedirs(outside)
+            for folder in (os.path.join(made, "release", "bin"), os.path.join(made, "release"), outside):
+                with open(os.path.join(folder, "file"), "w", encoding="utf-8") as fh:
+                    fh.write("x")
+            os.symlink(outside, os.path.join(made, "release", "link"))
+            for folder in (os.path.join(made, "release", "bin"), os.path.join(made, "release"), made, outside):
+                os.chmod(folder, 0o555)
+            st = os.lstat(made)
+            try:
+                fs_ops.safe_rmdir_beneath(tmp, "made", st.st_dev, st.st_ino)
+                self.assertFalse(os.path.lexists(made))
+                self.assertEqual((os.listdir(outside), os.stat(outside).st_mode & 0o777), (["file"], 0o555))
+            finally:
+                for here, _, _ in os.walk(tmp):
+                    os.chmod(here, 0o700)
 
     def test_on_a_short_disk_temporary_folders_go_every_hour_and_not_only_with_the_big_clean_up(self) -> None:
         troot, state = os.path.join(self.tmp, "t"), os.path.dirname(self.store.db_path)
