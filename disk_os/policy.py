@@ -93,7 +93,8 @@ class Policy:
     limits: tuple[tuple[str, float], ...] = ()
     # When a working copy whose commit is on its remote goes by itself. Empty: never.
     finished_copies: dict[str, Any] = field(default_factory=dict)
-    # Who is told, once, when free space falls below a line: {"below_gib": 25, "command": [...]}. The text is on stdin.
+    # Who is told when free space falls below a line, and at every 5 GiB further down: {"below_gib": 25, "command": [...]}.
+    # The text is on stdin.
     alarm: dict[str, Any] = field(default_factory=dict)
     # macOS: restart the system's file watcher once it holds this much memory. 0: never.
     file_watcher_limit_gib: float = 0.0

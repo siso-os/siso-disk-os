@@ -409,7 +409,7 @@ class Guard(Folder):
                  mock.patch.object(cli, "external_scan", return_value=False), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(args), 0)
             self.assertEqual((cleaned.call_count, took.call_count), (times, times))
-            self.assertEqual(took.call_args.kwargs["lines"], (30 * GIB, 25 * GIB))
+            self.assertEqual(took.call_args.kwargs["lines"], tuple(gib * GIB for gib in (30, 25, 20, 15, 10, 5)))
 
 
 if __name__ == "__main__":

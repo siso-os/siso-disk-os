@@ -14,7 +14,7 @@ from disk_os.archive import ArchiveError, archive_git_ref, preserve
 from disk_os import fingerprint, release, telemetry, tiering
 from disk_os.fleet import LOCAL_ONLY, STATES
 from disk_os import finished
-from disk_os.autopilot import holders_in_words, optimize_audit, report_big_folders, run_autopilot, run_guard, sound_alarm, sweep_finished
+from disk_os.autopilot import alarm_lines, holders_in_words, optimize_audit, report_big_folders, run_autopilot, run_guard, sound_alarm, sweep_finished
 from disk_os.capacity import Workload, capacity, gib_bytes, run as run_budgeted, thousandths
 from disk_os.clones import unique_usage
 from disk_os.compress import compress_folders
@@ -1397,9 +1397,9 @@ def main(argv: list[str] | None = None) -> int:
             floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
             gib_bytes(floor)
             store = LeaseStore(state_db)
-            lines = tuple(int(float(gib) * 1024**3) for gib in (floor, policy.alarm.get("below_gib", 0)))
+            lines = (int(floor * 1024**3), *alarm_lines(policy))
             # Clean first. The survey reads the whole disk, and on a crowded machine that once took over half an hour.
-            # When free space falls meanwhile, the survey stops and the guard starts over.
+            # When free space falls under a line meanwhile, the survey stops and the guard starts over, so the alarm rings.
             for _ in range(3):
                 data = run_guard(
                     policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
