@@ -15,4 +15,5 @@ Never merge or push with a failing check, a missing invariant test, or a private
 - **Public core vs. private policy:** This package exports MIT to `siso-os/siso-disk-os`. Keep host paths, volume UUIDs, and tenant maps strictly in external policy JSON (`$SISO_DISK_POLICY` or `~/.config/siso-disk/policy.json`).
 - **Fail-closed safety:** `L0` Sacred overrides every rule; unclassified paths default to `L4` Hold. Never add blanket `git clean -fdX`, Trash sweeps, or browser-profile cleanup.
 - **Zero-dependency core:** Pure Python 3.11+ stdlib + `sqlite3` (plus optional small host-compiled C syscall helper for `openat2`/`renameat2`/`statx` on Linux).
+- **Product page:** `site/` holds the words (`page.json`) and moving pictures (`scenes.js`); `packages/labs-frame/page.mjs` prints it and `wrangler deploy` there publishes it. Every answer in `scenes.js` names the test that holds it; change both together.
 - **Iterating safely:** Follow [`ITERATION-PLAYBOOK.md`](./ITERATION-PLAYBOOK.md) — every new failure mode discovered in review or production MUST become a permanent regression test in `tests/`.

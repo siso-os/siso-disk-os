@@ -36,11 +36,11 @@ One pass covers the data volume. VM disks count what they hold, not what they pr
 
 ### When the disk is short and nothing is left to free
 
-Once an hour the guard removes finished working copies, whatever the free space is. Below the floor a copy waits a third of its usual quiet hours, because the proof on the remote keeps the work safe, not the wait. It does this before the snapshot, which can take long on a crowded machine. When free space falls under the floor or the alarm line during the snapshot, the snapshot stops and the guard cleans again at once. The policy switches it on:
+Once an hour the guard removes finished working copies, whatever the free space is. Below the floor a copy waits a third of its usual quiet hours, because the proof on the remote keeps the work safe, not the wait. It does this before the snapshot, which can take long on a crowded machine, and goes on while each round of five minutes still removes something and leaves copies unseen. When free space falls under the floor or the alarm line during the snapshot, the snapshot stops and the guard cleans again at once. The policy switches it on:
 
 ```json
 "finished_copies": {
-  "landed_hours": 6, "pushed_hours": 48,
+  "landed_hours": 6, "joined_hours": 24, "pushed_hours": 48,
   "rebuilt": [".out"], "more_roots": ["~/scratch"],
   "open_sessions": {"db": "~/app/state.sqlite", "query": "SELECT folder FROM sessions WHERE closed_at IS NULL"}
 }
@@ -48,7 +48,7 @@ Once an hour the guard removes finished working copies, whatever the free space 
 
 It looks in `worktree_roots`, in `more_roots` and among the whole clones in `primary_repo_roots`, which themselves always stay. Nothing else in Disk OS removes a working copy because its work is done: `siso-disk duplicate-repos` only lists.
 
-A copy goes when its remote lists its commit, nothing in it is unsaved and nobody uses it. It has to be idle for `landed_hours` once the work is in the default branch or its branch is gone from the remote, and for `pushed_hours` before that. Without `pushed_hours`, only landed work goes. `rebuilt` names ignored folders a build makes again. `siso-disk finished` says which would go and why each other one stays. `siso-disk undo OP_ID` checks a removed copy out again.
+A copy goes when its remote lists its commit, nothing in it is unsaved and nobody uses it. It has to be idle for `landed_hours` once the work is in the default branch or its branch is gone from the remote, and for `pushed_hours` before that. `joined_hours` is for work that another branch on the remote has already taken in and gone on from, as when several branches are joined into one before they land. Without `pushed_hours` and `joined_hours`, only landed work goes. `rebuilt` names ignored folders a build makes again. `siso-disk finished` says which would go and why each other one stays. `siso-disk undo OP_ID` checks a removed copy out again.
 
 `"alarm": {"below_gib": 25, "command": ["notify-owner"]}` tells one person when free space is still under the line after the guard's clean-up. The text comes on standard input. It is sent once, and again only after free space has been 5 GiB above the line.
 

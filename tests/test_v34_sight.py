@@ -34,6 +34,10 @@ class Folder(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="disk-sight-")
         self.addCleanup(tmp.cleanup)
         self.top = os.path.realpath(tmp.name)
+        # Without this a test that runs `guard --apply` uses this machine's own settings, and rings its real alarm.
+        env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": f"{self.top}/config", "SISO_DISK_POLICY": ""})
+        env.start()
+        self.addCleanup(env.stop)
 
 
 @MAC
@@ -388,6 +392,9 @@ class Snapshots(Folder):
 
 
 class Guard(Folder):
+    def test_these_tests_do_not_use_the_settings_of_the_machine_they_run_on(self) -> None:
+        self.assertEqual(Policy.load().policy_source, "builtin-default")
+
     def test_the_guard_takes_the_snapshot_and_a_preview_does_not(self) -> None:
         args = ["guard", "--db", f"{self.top}/i.sqlite", "--state-db", f"{self.top}/s.sqlite", "--json"]
         for more, times in (([], 0), (["--apply"], 1)):
@@ -410,6 +417,28 @@ class Guard(Folder):
                 self.assertEqual(cli.main(args), 0)
             self.assertEqual((cleaned.call_count, took.call_count), (times, times))
             self.assertEqual(took.call_args.kwargs["lines"], tuple(gib * GIB for gib in (30, 25, 20, 15, 10, 5)))
+
+    def test_on_a_short_disk_it_removes_every_finished_copy_before_it_surveys(self) -> None:
+        args = ["guard", "--db", f"{self.top}/i.sqlite", "--state-db", f"{self.top}/s.sqlite", "--json", "--floor", "30"]
+
+        def rounds(*finished: tuple, short: bool = True, apply: bool = True) -> tuple[int, int, list]:
+            answers = [{"free_bytes": 1, "floor_bytes": 1, "below_floor": short,
+                        "finished": {"enabled": True, "apply": apply, "kept": {}, "removed": [{"path": p} for p in gone],
+                                     "stopped": stopped}} for gone, stopped in finished]
+            out = io.StringIO()
+            with mock.patch.object(cli, "refresh_snapshot", return_value={"taken": False}) as took, \
+                 mock.patch.object(cli, "sound_alarm", return_value=None) as rang, \
+                 mock.patch.object(cli, "run_guard", side_effect=answers) as cleaned, \
+                 mock.patch.object(cli, "external_scan", return_value=False), contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(args + ["--apply"] * apply), 0)
+            self.assertEqual(rang.call_count, cleaned.call_count * apply, "the alarm is looked at after every round")
+            return cleaned.call_count, took.call_count, [row["path"] for row in json.loads(out.getvalue())["data"]["finished"]["removed"]]
+
+        more, end = (["a", "b"], True), (["c"], False)
+        self.assertEqual(rounds(more, end), (2, 1, ["a", "b", "c"]))
+        self.assertEqual(rounds(more, ([], True)), (2, 1, ["a", "b"]), "a round that removes nothing ends it")
+        self.assertEqual(rounds(more, short=False), (1, 1, ["a", "b"]))
+        self.assertEqual(rounds(more, apply=False), (1, 0, ["a", "b"]))
 
 
 if __name__ == "__main__":

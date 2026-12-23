@@ -123,6 +123,41 @@ class Finished(V29Base):
         self.idle("open", 49)
         self.assertEqual(len(self.sweep()["removed"]), 1)
 
+    def test_work_that_a_later_branch_took_in_waits_less_than_work_that_is_only_pushed(self) -> None:
+        path = self.copy("part", land=False, idle=23)
+        policy = replace(self.policy, finished_copies={**self.policy.finished_copies, "joined_hours": 24})
+        git(self.main, "push", "-q", "origin", "part:same-place")
+        self.idle("part", 25)
+        self.assertEqual(self.why(path, policy=policy), "pushed-but-not-landed", "a second name is not a later branch")
+        git(self.main, "switch", "-q", "-c", "round")
+        git(self.main, "merge", "-q", "--no-ff", "-m", "join part", "part")
+        git(self.main, "push", "-q", "origin", "round")
+        git(self.main, "switch", "-q", "main")
+        self.idle("part", 23)
+        self.assertEqual(self.why(path, policy=policy), "joined-but-not-landed")
+        self.idle("part", 25)
+        self.assertEqual(self.why(path), "pushed-but-not-landed", "the rule is off until the policy names it")
+        tip = git(self.remote, "rev-parse", "round")
+        git(self.remote, "update-ref", "-d", "refs/heads/round")
+        self.assertEqual(self.why(path, policy=policy), "pushed-but-not-landed", "the remote no longer has that branch")
+        git(self.remote, "update-ref", "refs/heads/round", tip)
+        [gone] = self.sweep(policy)["removed"]
+        self.assertFalse(gone["landed"])
+        finished.bring_back(gone["op_id"], self.store)
+        self.assertEqual(git(path, "rev-parse", "--abbrev-ref", "HEAD"), "part")
+
+    def test_its_own_branch_gone_further_is_not_a_later_branch(self) -> None:
+        path = self.copy("mine-too", land=False, idle=25)
+        head = git(path, "rev-parse", "HEAD")
+        write(os.path.join(path, "more.txt"), "more")
+        git(path, "add", ".")
+        git(path, "commit", "-qm", "more")
+        git(path, "push", "-q", "origin", "mine-too")
+        git(path, "reset", "-q", "--hard", head)
+        self.idle("mine-too", 25)
+        policy = replace(self.policy, finished_copies={**self.policy.finished_copies, "joined_hours": 24})
+        self.assertEqual(self.why(path, policy=policy), "pushed-but-not-landed")
+
     def test_what_is_not_on_the_remote_stays(self) -> None:
         path = self.copy("mine", push=False, land=False)
         self.assertEqual(self.why(path), "not-on-the-remote")
@@ -370,6 +405,8 @@ class Finished(V29Base):
         self.assertEqual(guard(31)["removed"], [])
         self.assertEqual([row["path"] for row in guard(29)["removed"]], [path])
         self.assertEqual(finished.sooner(self.policy).finished_copies, {"landed_hours": 2, "pushed_hours": 16, "rebuilt": [".out"]})
+        policy = replace(self.policy, finished_copies={"landed_hours": 6, "joined_hours": 24})
+        self.assertEqual(finished.sooner(policy).finished_copies, {"landed_hours": 2, "joined_hours": 8})
 
     def test_undo_refuses_a_place_that_is_taken_and_can_be_tried_again(self) -> None:
         path = self.copy("taken")
@@ -465,7 +502,8 @@ class BigFolders(V29Base):
             self.assertEqual(too_big(conn, policy), [])
 
     def test_a_rule_without_hours_is_refused(self) -> None:
-        for bad in ({"pushed_hours": 4}, {"landed_hours": 0}, {"landed_hours": 6, "pushed_hours": "9"}, {"landed_hours": True}):
+        for bad in ({"pushed_hours": 4}, {"landed_hours": 0}, {"landed_hours": 6, "pushed_hours": "9"}, {"landed_hours": True},
+                    {"landed_hours": 6, "joined_hours": 0}):
             path = write(os.path.join(self.tmp, "policy.json"), json.dumps({"finished_copies": bad}))
             with self.assertRaises(ValueError):
                 Policy.load(path)
