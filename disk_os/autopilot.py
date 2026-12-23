@@ -1131,7 +1131,7 @@ FINISHED_STAMP = "guard-last-finished-copies"
 ALARM_STAMP = "guard-alarm-told"
 WATCHER_STAMP = "guard-last-file-watcher-restart"
 THIN_STAMP = "last-thin-clones"
-ALARM_CLEARS_ABOVE = 5 * 1024**3
+ALARM_STEP = 5 * 1024**3  # between the alarm's lines, and how far above the first one it is ready again
 
 
 def _guard_tmpfs(
@@ -1251,19 +1251,33 @@ def report_big_folders(index_db_path: str, policy: Policy, store: LeaseStore, is
     return found
 
 
+def alarm_lines(policy: Policy) -> tuple[int, ...]:
+    """The policy's line and every step below it, highest first."""
+    return tuple(range(int(float(policy.alarm.get("below_gib", 0)) * 1024**3), 0, -ALARM_STEP))
+
+
 def sound_alarm(policy: Policy, store: LeaseStore, free: int, words: str) -> str | None:
-    """Tell the policy's `alarm` command once when free space is under the line, and again only after it recovered."""
-    if not policy.alarm:
+    """Tell the policy's `alarm` command when free space falls under one of `alarm_lines`, once for each line.
+
+    Once was not enough: a disk that rang at 22.5 GiB lost 7 more within 16 minutes, and nobody was told.
+    """
+    lines = alarm_lines(policy)
+    if not lines:
         return None
     told = os.path.join(os.path.dirname(store.db_path), ALARM_STAMP)
-    line = float(policy.alarm["below_gib"]) * 1024**3
-    if free >= line:
-        if free >= line + ALARM_CLEARS_ABOVE:
+    if free >= lines[0]:
+        if free >= lines[0] + ALARM_STEP:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(told)
         return None
     if os.path.lexists(told):
-        return "told-already"
+        try:
+            with open(told, encoding="utf-8") as fh:
+                last = int(fh.readline())
+        except (OSError, ValueError):  # written before the number was kept
+            last = lines[0] - 1
+        if not any(free < rung <= last for rung in lines):
+            return "told-already"
     text = (f"Low disk on {socket.gethostname()}: {free / 1024**3:.1f} GiB free, below the alarm at "
             f"{policy.alarm['below_gib']:g} GiB, after everything Disk OS may clean by itself. {words}")
     command = [os.path.expanduser(part) for part in policy.alarm["command"]]
@@ -1275,7 +1289,7 @@ def sound_alarm(policy: Policy, store: LeaseStore, free: int, words: str) -> str
     if failed:  # no stamp, so the next run tries again
         return f"not-sent: {failed}"
     with open(told, "w", encoding="utf-8") as fh:
-        fh.write(text)
+        fh.write(f"{free}\n{text}")
     return "sent"
 
 

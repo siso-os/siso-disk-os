@@ -398,19 +398,32 @@ class Finished(V29Base):
 
 
 class Alarm(V29Base):
-    def test_it_tells_once_tries_again_when_it_failed_and_is_ready_again_after_recovery(self) -> None:
+    def test_it_tries_again_when_it_failed_and_is_ready_again_after_recovery(self) -> None:
         heard, gib = os.path.join(self.tmp, "heard"), 1024**3
         ok = Policy(policy_source="test", alarm={"below_gib": 25, "command": ["/bin/sh", "-c", f"cat >> '{heard}'"]})
         broken = replace(ok, alarm={**ok.alarm, "command": ["/bin/sh", "-c", "exit 3"]})
         missing = replace(ok, alarm={**ok.alarm, "command": ["~/no/such/program"]})
         told = [sound_alarm(policy, self.store, int(free * gib), "Biggest: x.") for policy, free in (
-            (ok, 26), (broken, 24), (missing, 24), (ok, 24), (ok, 3), (ok, 26), (ok, 24), (ok, 30), (ok, 24), (Policy(), 1))]
+            (ok, 26), (broken, 24), (missing, 24), (ok, 24), (ok, 20), (ok, 26), (ok, 24), (ok, 30), (ok, 24), (Policy(), 1),
+            (replace(ok, alarm={**ok.alarm, "below_gib": 0}), 1))]
         self.assertEqual([t and t.split(":")[0] for t in told],
-                         [None, "not-sent", "not-sent", "sent", "told-already", None, "told-already", None, "sent", None])
+                         [None, "not-sent", "not-sent", "sent", "told-already", None, "told-already", None, "sent", None, None])
         with open(heard, encoding="utf-8") as fh:
             text = fh.read()
         self.assertEqual(text.count("24.0 GiB free, below the alarm at 25 GiB"), 2)
         self.assertIn("Biggest: x.", text)
+
+    def test_it_rings_once_at_every_line_further_down_and_not_while_the_disk_swings(self) -> None:
+        gib = 1024**3
+        ok = Policy(policy_source="test", alarm={"below_gib": 25, "command": ["/bin/sh", "-c", "cat > /dev/null"]})
+        told = [sound_alarm(ok, self.store, int(free * gib), "") for free in (22.5, 20, 19.9, 24, 19, 15, 14.9, 2, 1, 30, 20, 19.9)]
+        once = "told-already"
+        self.assertEqual(told, ["sent", once, "sent", once, once, once, "sent", "sent", once, None, "sent", "sent"])
+
+    def test_the_note_of_an_older_version_counts_as_told_at_the_line(self) -> None:
+        ok = Policy(policy_source="test", alarm={"below_gib": 25, "command": ["/bin/sh", "-c", "cat > /dev/null"]})
+        write(os.path.join(os.path.dirname(self.store.db_path), "guard-alarm-told"), "Low disk on somewhere: 24.0 GiB free")
+        self.assertEqual([sound_alarm(ok, self.store, int(free * 1024**3), "") for free in (21, 19)], ["told-already", "sent"])
 
     def test_an_alarm_that_could_never_ring_is_refused(self) -> None:
         for bad in ({"below_gib": 25}, {"command": ["x"]}, {"below_gib": "25", "command": ["x"]}, {"below_gib": 25, "command": "x"}):
