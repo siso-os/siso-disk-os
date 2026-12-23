@@ -249,6 +249,10 @@ def _posix_safe_rmdir_beneath(
             since = time.monotonic()
 
     def _drain_dir_fd(dfd: int, dev_pin: int) -> None:
+        mode = stat_mod.S_IMODE(os.fstat(dfd).st_mode)
+        if mode & 0o300 != 0o300:  # a read-only folder keeps what is in it until its owner opens it
+            with contextlib.suppress(PermissionError):
+                os.fchmod(dfd, mode | 0o700)
         # Collect entry names from fd; os.listdir(fd) works on Linux & macOS.
         for name in os.listdir(dfd):
             if name in (".", ".."):

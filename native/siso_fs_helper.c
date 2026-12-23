@@ -169,6 +169,9 @@ static int cmd_safe_rename(const char *src_parent, const char *src_name,
 }
 
 static int rmdir_fd_contents(int dirfd, uint64_t root_dev) {
+    /* A read-only folder keeps what is in it until its owner opens it. */
+    struct stat own;
+    if (fstat(dirfd, &own) == 0 && (own.st_mode & 0300) != 0300) (void)!fchmod(dirfd, (own.st_mode & 07777) | 0700);
     int dupfd = dup(dirfd);
     if (dupfd < 0) return -1;
     DIR *dp = fdopendir(dupfd);
