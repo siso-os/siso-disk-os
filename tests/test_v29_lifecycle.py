@@ -690,6 +690,44 @@ class OpsTests(V29Base):
         self.assertEqual(third["tmp"]["action"], "tmp-pressure-sweep")
         self.assertFalse(os.path.exists(e2))
 
+    def test_on_a_short_disk_temporary_folders_go_every_hour_and_not_only_with_the_big_clean_up(self) -> None:
+        troot, state = os.path.join(self.tmp, "t"), os.path.dirname(self.store.db_path)
+        pol = Policy(tmp_roots=(troot,), tmp_classes=(("ephemeral_harness", ("fx-",)),), policy_source="test")
+
+        def left(name: str, hours: float) -> str:
+            folder = os.path.dirname(write(os.path.join(troot, name, "f"), "x" * 5000))
+            age(folder, hours)
+            return folder
+
+        def guard(free: int = 1, **more: str) -> dict:
+            with mock.patch("disk_os.tmpwatch.root_kind", return_value="persistent"), \
+                 mock.patch("disk_os.autopilot.run_autopilot", side_effect=AssertionError("the big clean-up has its pause")):
+                return run_guard(pol, self.store, apply=True, free_bytes=free, **more)
+
+        write(os.path.join(state, "guard-last-escalation"), "now")
+        killed, running = left("fx-Killed1", 1), left("fx-Runs123", 0)
+        self.assertFalse(guard(1 << 50).get("cleared_tmp"), "enough room: nothing changes")
+        self.assertTrue(os.path.exists(killed))
+        out = guard()
+        self.assertEqual((out["action"], out["cleared_tmp"]["reaped_count"], out["cleared_tmp"]["held_count"]), ("cooldown", 1, 1))
+        self.assertGreaterEqual(out["cleared_tmp"]["reaped_bytes"], 5000)
+        self.assertEqual((os.path.exists(killed), os.path.exists(running)), (False, True))
+        again = left("fx-Again12", 1)
+        self.assertFalse(guard().get("cleared_tmp"), "once an hour")
+        age(os.path.join(state, "guard-last-tmp-clearing"), 1.1)
+        guard()
+        self.assertFalse(os.path.exists(again))
+        age(os.path.join(state, "guard-last-tmp-clearing"), 1.1)
+        with mock.patch("disk_os.autopilot.sweep_tmp", side_effect=OSError("no such disk")):
+            self.assertEqual(guard()["cleared_tmp"], {"error": "no such disk"}, "the guard goes on to its alarm")
+        os.unlink(os.path.join(state, "guard-last-escalation"))
+        age(os.path.join(state, "guard-last-tmp-clearing"), 1.1)
+        last = left("fx-Last123", 1)
+        with mock.patch("disk_os.autopilot.nothing_to_free", return_value="Nothing is old enough."), \
+             mock.patch("disk_os.autopilot.open_or_bump_issue", return_value={}):
+            out = guard(index_db_path=os.path.join(self.tmp, "none.sqlite"))
+        self.assertEqual((out["action"], os.path.exists(last)), ("nothing-to-free", False), "the pause is over, and no cycle runs")
+
     @unittest.skipUnless(platform.system() == "Linux", "systemd units")
     def test_install_agent_refresh_units_rewrites_only_units(self) -> None:
         res = fleet.install_agent("linux-workstation", home_dir=self.home, enable_schedulers=False)

@@ -747,6 +747,10 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             print(f"  snapshot #{data['snapshot']['id']} taken in {data['snapshot']['seconds']}s")
         for line in _finished_lines(data.get("finished") or {}):
             print(f"  {line}")
+        if data.get("cleared_tmp"):
+            c = data["cleared_tmp"]
+            print(f"  TEMPORARY FOLDERS: {c['error']}" if "error" in c else
+                  f"  TEMPORARY FOLDERS: removed {c['reaped_count']} ({format_bytes(c['reaped_bytes'])}). Staying: {c['held_count']}.")
         for row in data.get("big_folders", []):
             over = f"over its limit of {row['limit_gib']:g} GiB" if row["limit_gib"] is not None else (
                 "no limit" if row["owner"] else "no owner")
@@ -1413,7 +1417,7 @@ def main(argv: list[str] | None = None) -> int:
                 found = data.get("finished") or {}
                 now = found.get("removed", [])
                 gone += now
-                did.update({part: data[part] for part in ("finished", "autopilot") if data.get(part)})
+                did.update({part: data[part] for part in ("finished", "autopilot", "cleared_tmp") if data.get(part)})
                 if args.apply and data.get("below_floor") and found.get("stopped") and now:
                     continue
                 snapshot = refresh_snapshot(policy, db_path, lines=lines) if args.apply else {"taken": False}

@@ -1127,6 +1127,7 @@ def run_autopilot(
 
 GUARD_STAMP = "guard-last-escalation"
 TMP_GUARD_STAMP = "guard-last-tmp-sweep"
+TMP_SHORT_STAMP = "guard-last-tmp-clearing"
 FINISHED_STAMP = "guard-last-finished-copies"
 ALARM_STAMP = "guard-alarm-told"
 WATCHER_STAMP = "guard-last-file-watcher-restart"
@@ -1168,6 +1169,19 @@ def _guard_tmpfs(
     return out
 
 
+
+
+def _clear_tmp(policy: Policy, store: LeaseStore) -> dict[str, Any]:
+    """The cycle's own sweep of temporary folders, once an hour while no cycle runs. A test run that is killed leaves its
+    folder behind, and on a short disk that was 3.7 GiB within one hour, while the next cycle was two hours away."""
+    if not policy.tmp_roots or not _due(store, TMP_SHORT_STAMP, 3600.0):
+        return {}
+    try:
+        with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            res = sweep_tmp(policy, store, apply=True)
+    except (OSError, FsOpError) as exc:
+        return {"error": str(exc)}
+    return {k: res[k] for k in ("reaped_count", "reaped_bytes", "rescued_count", "held_count")}
 
 
 ESCALATED_CACHE_H, ESCALATED_IDLE_H = 4.0, 12.0
@@ -1310,7 +1324,7 @@ def run_guard(
     policy's native prunes. A cooldown stops a machine that stays below the floor from churning every hour;
     if a cycle leaves it below the floor, one deduped issue names the gap. When the last cycle freed next to
     nothing and nothing new has become old enough to touch, the cycle is skipped, and the low-space issue says who
-    holds the disk instead.
+    holds the disk instead. While no cycle runs, the temporary folders are still swept, once an hour.
 
     First of all, whatever the floor says, finished working copies go (INV-33), once an hour; below the floor, or below
     the policy's `aim_gib`, after a third of their quiet hours.
@@ -1351,6 +1365,8 @@ def run_guard(
     if apply and time.time() - last < cooldown_hours * 3600.0:
         out["action"] = "cooldown"
         out["cooldown_left_s"] = int(cooldown_hours * 3600.0 - (time.time() - last))
+        if "sweep" not in (tmp_out or {}):
+            out["cleared_tmp"] = _clear_tmp(policy, store)
         return out
     held = holders_in_words(index_db_path, policy, store) if index_db_path else ""
     why = index_db_path and nothing_to_free(
@@ -1359,6 +1375,7 @@ def run_guard(
     if why:
         out.update(action="nothing-to-free", why=why, holders=held)
         if apply:
+            out["cleared_tmp"] = _clear_tmp(policy, store)
             out["issue"] = open_or_bump_issue(
                 title=f"Free space low ({free / 1024**3:.1f} GiB), and a clean-up would free nothing",
                 severity="HIGH", category="kernel", fingerprint=LOW_SPACE.get(health.engine, "kernel:low-free-space"),
