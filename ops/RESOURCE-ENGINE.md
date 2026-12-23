@@ -23,7 +23,7 @@ Each applied disposition window records logical bytes, estimated exclusive bytes
 
 ### Where free space went (macOS)
 
-`guard --apply` takes a snapshot of the whole disk when the newest is an hour old, so no separate scan job is needed. `siso-disk scan --fast --whole` takes one by hand. With none for three hours, the guard opens an issue that holds the last error, and the next snapshot closes it.
+`guard --apply` takes a snapshot of the whole disk when the newest is an hour old, so no separate scan job is needed. `siso-disk scan --fast --whole` takes one by hand. When two guards run at once, only one takes it. With none for three hours, the guard opens an issue that holds the last error, and the next snapshot closes it.
 
 One pass covers the data volume. VM disks count what they hold, not what they promise, and a clone or a second hard link adds nothing. Swap and the other volumes come from `diskutil`. Files that are deleted but still open have rows of their own. Folders under 64 MiB are added to the one above them.
 
@@ -84,7 +84,7 @@ Owners come from the policy file, `"owners": {"~/path": "name"}` or `{"~/path": 
 - A call that hangs is given up at that moment too, and the job starts without a claim. A watcher that hangs for a minute ends, and its claim with it.
 - One pass takes about 0.15 seconds, and a watcher about 15 MB while the job runs.
 
-[`hooks/agent-shell.sh`](../hooks/agent-shell.sh) does this for every coding agent on a machine. Its first lines say how to switch it on and off. It adds up to two milliseconds to a command that is no test, build or type check.
+[`hooks/agent-shell.sh`](../hooks/agent-shell.sh) does this for every Claude Code, Codex and Antigravity agent on a machine. Its first lines say how to switch it on and off. An agent inside a sandbox that cannot read the file does not wait, and its commands run as before. It adds up to two milliseconds to a command that is no test, build or type check.
 
 Why these numbers: a day of real test commands (4,311 on a laptop, 2,805 on a small server) was replayed with different rules. Waiting for idle processors, or keeping to the number there are, made the day longer by up to half. Sharing them twice over and waiting only for memory made it 17 to 35% shorter where memory was short, and never longer. Letting in one job at a time while memory is short made the day of the small server 55% longer than no gate. The order in the line, and waiting 30, 60 or 120 seconds, made no difference worth having. The replay assumes that jobs slow down evenly when they share, so take the direction from it, not the exact size.
 

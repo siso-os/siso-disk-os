@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from disk_os import autopilot, cli, scanner, sight
+from disk_os.fs_ops import run_lock
 from disk_os.policy import Policy
 
 MIB = 1024 * 1024
@@ -344,6 +345,22 @@ class Snapshots(Folder):
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE snapshots SET ts = ts - 3601")
         self.assertTrue(self.refresh(return_value=good)["taken"])
+
+    def test_only_one_process_surveys_the_disk_at_a_time(self) -> None:
+        lock = f"{self.top}/state/survey.lock"
+
+        def walk(*_args: object, **_more: object) -> dict:
+            with self.assertRaises(BlockingIOError), run_lock(lock, wait=False):
+                pass
+            return {"rows": [("free", "", 1, 0, 0, 0)], "whole": {}, "seconds": 2.0}
+
+        with run_lock(lock):
+            other = self.refresh(side_effect=AssertionError("a second walk"))
+        self.assertEqual((other["taken"], other["space_fell"]), (False, False))
+        self.assertIn("another process is taking one now", other["error"])
+        full = self.refresh(side_effect=BlockingIOError(35, "no more processes"))  # not to be taken for another survey
+        self.assertIn("no more processes", full["error"])
+        self.assertTrue(self.refresh(side_effect=walk)["taken"])
 
     def test_a_quick_scan_is_no_snapshot_of_the_whole_disk(self) -> None:
         scanner.run_scan(self.policy, db_path=self.db, fast=True)

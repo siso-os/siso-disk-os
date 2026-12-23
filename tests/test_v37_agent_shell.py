@@ -11,6 +11,7 @@ import unittest
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks/agent-shell.sh"
 WRAPPED = "source /s.sh 2>/dev/null || true && : && eval '{}' < /dev/null && pwd -P >| /tmp/claude-{}-cwd"
+AGENTS = ("CLAUDECODE", "CODEX_THREAD_ID", "ANTIGRAVITY_AGENT")  # What each agent's program sets in its shells.
 SHELLS = [name for name in ("bash", "zsh") if shutil.which(name)]
 
 
@@ -29,7 +30,7 @@ class AgentShellTests(unittest.TestCase):
     def run_in(self, shell, command, *args, agent="CLAUDECODE", **env):
         """What the shell printed, its exit code, and what the gate was asked: the process it waits for, and the words."""
         (self.home / "asked").unlink(missing_ok=True)
-        clean = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CODEX_THREAD_ID", "SISO_DISK_JOB")}
+        clean = {k: v for k, v in os.environ.items() if k not in (*AGENTS, "SISO_DISK_JOB")}
         clean |= {"HOME": str(self.home), "ZDOTDIR": str(self.home), "BASH_ENV": str(self.home / "env.sh"), **env}
         done = subprocess.run([shell, "-c", command, *args], capture_output=True, text=True, input="in\n", timeout=20,
                               env={**clean, **({agent: "1"} if agent else {})})
@@ -73,11 +74,14 @@ class AgentShellTests(unittest.TestCase):
                 self.assertLess(self.worked() - before, 5)
                 self.assertEqual(bool(asked), command != long)
 
+    def test_every_agents_test_run_asks(self):
+        for shell in SHELLS:
+            self.assertEqual([a for a in AGENTS if not self.run_in(shell, ": npm test", agent=a)[1]], [])
+
     def test_a_person_and_a_part_of_a_job_never_ask(self):
         for shell in SHELLS:
             self.assertEqual(self.run_in(shell, ": npm test", agent=None)[1], [])
             self.assertEqual(self.run_in(shell, ": npm test", SISO_DISK_JOB="1")[1], [])
-            self.assertTrue(self.run_in(shell, ": npm test", agent="CODEX_THREAD_ID")[1])
 
     def test_a_strict_shell_runs_its_command_without_a_gate(self):
         for name in (".zshenv", "env.sh"):
