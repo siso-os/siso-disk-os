@@ -464,13 +464,15 @@ class Guard(Folder):
         big = {"mode": "apply", "net_free_bytes": 5, **dict.fromkeys((
             "total_reclaimed_bytes", "df_free_before_bytes", "df_free_after_bytes", "git_garbage_reclaimed_bytes", "dedupe_bytes"), 6)}
         answers = [{**room, "action": "escalated-autopilot", "finished": swept, "autopilot": big},
+                   {**room, "action": "cooldown", "cleared_tmp": {"reaped_count": 7, "reaped_bytes": 2048, "held_count": 3}},
                    {**room, "action": "cooldown"}]
         out = io.StringIO()
-        with mock.patch.object(cli, "refresh_snapshot", side_effect=[{"taken": False, "space_fell": True}, {"taken": False}]), \
+        with mock.patch.object(cli, "refresh_snapshot", side_effect=[{"taken": False, "space_fell": True}] * 2 + [{"taken": False}]), \
              mock.patch.object(cli, "sound_alarm", return_value=None), mock.patch.object(cli, "run_guard", side_effect=answers), \
              mock.patch.object(cli, "external_scan", return_value=False), contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["guard", "--db", f"{self.top}/i.sqlite", "--state-db", f"{self.top}/s.sqlite", "--apply"]), 0)
-        for words in ("action=escalated-autopilot", "FINISHED COPIES: removed 1. Staying: 4 used-lately.", "siso-disk undo op_1", "net-free=5 B"):
+        for words in ("action=escalated-autopilot", "FINISHED COPIES: removed 1. Staying: 4 used-lately.", "siso-disk undo op_1", "net-free=5 B",
+                      "TEMPORARY FOLDERS: removed 7 (2.00 KiB). Staying: 3."):
             self.assertIn(words, out.getvalue())
 
 
