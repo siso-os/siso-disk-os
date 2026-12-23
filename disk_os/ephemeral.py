@@ -11,15 +11,19 @@ directories whose children are single sessions. A session is reaped only when:
 - no git repo inside has uncommitted tracked changes, untracked non-ignored files,
   stash entries, unpushed commits (from any branch, tag or a detached HEAD), or
   commits with no remote at all,
-- no sensitive ignored file (.env*, .db, .sqlite, keys) sits inside (INV-02).
+- no sensitive ignored file (.env*, .db, .sqlite, keys) sits inside (INV-02). A public
+  certificate and a browser profile's lists of rules and warnings are not sensitive.
 
-Small notes and scripts (<1 MiB, outside dependency/build/.git dirs) are kept in a
-per-session tar.gz beside the reaped dirs, so the reap never crosses a seat's wall.
+Every file that would be gone for good is kept in a per-session tar.gz beside the reaped
+dirs, so the reap never crosses a seat's wall: all but dependencies, builds, caches and what
+a remote holds. When large ones (1 MiB and more) are over half the session, it stays.
 """
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
+import stat
 import subprocess
 import tarfile
 import time
@@ -38,17 +42,25 @@ NOTES_DIRNAME = ".siso-notes"
 # Never a session: quarantine slots (a scratch root may also be an ephemeral root) and other tool dirs.
 RESERVED_CHILDREN = frozenset({NOTES_DIRNAME, ".siso-quarantine"})
 NOTE_MAX_BYTES = 1024 * 1024
-# Dirs whose mtimes reflect installs/builds, not a person's or agent's work.
+# Dirs whose mtimes reflect installs/builds, not a person's or agent's work. The last two rows: a test browser's caches.
 BULK_DIRS = frozenset(
-    {"node_modules", ".git", ".next", "dist", "target", ".turbo", ".pnpm-store", ".venv", "build", ".cache", "__pycache__"}
+    {"node_modules", ".git", ".next", "dist", "target", ".turbo", ".pnpm-store", ".venv", "build", ".cache", "__pycache__",
+     "GPUPersistentCache", "GPUCache", "GrShaderCache", "GraphiteDawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+     "ShaderCache", "Code Cache", "Cache_Data"}
 )
+
+
+# What Chromium writes into every new profile. Nothing a person typed, and no sign-in.
+BROWSER_LISTS = frozenset({"first_party_sets.db", "heavy_ad_intervention_opt_out.db", "declarative_performance_observer.db"})
 
 
 def _git(repo: str, *args: str) -> str:
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    env.update(GIT_ASKPASS="true", GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10")  # Never a window.
     try:
         out = subprocess.run(
-            ["git", "-C", repo, *args], capture_output=True, text=True, env=env, timeout=30, check=False
+            ["git", "-C", repo, *args], capture_output=True, text=True, errors="surrogateescape", env=env, timeout=30,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return "\0error"
@@ -83,10 +95,16 @@ def _repo_hold_reason(repo: str) -> str | None:
     if not has_head and not has_refs:
         return None
     if not _git(repo, "remote"):
-        return "commits-without-remote"
+        # A stand-in made by a test: commits, and never a file in any of them.
+        return "commits-without-remote" if _git(repo, "log", "--all", "--reflog", *(["HEAD"] if has_head else []), "-1",
+                                                "--format=%h", "--", ".") else None
     # HEAD covers a detached checkout; --tags covers a local tag on a commit no remote has.
     revs = ["HEAD"] if has_head else []
     unpushed = _git(repo, "log", *revs, "--branches", "--tags", "--not", "--remotes", "--oneline", "-1")
+    if unpushed and unpushed != "\0error":
+        # The branch of a release is often gone while its tag stays: no remote branch leads there, but the tag does.
+        unpushed = _git(repo, "log", *revs, "--branches", "--tags", "--not", "--remotes", *_tags_on_a_remote(repo),
+                        "--oneline", "-1")
     if unpushed == "\0error":
         return "git-log-failed"
     if unpushed:
@@ -94,10 +112,40 @@ def _repo_hold_reason(repo: str) -> str | None:
     return None
 
 
+def _tags_on_a_remote(repo: str) -> list[str]:
+    """The tags a remote has at the same commit, asked of the remotes themselves. One that does not answer has none."""
+    there: set[str] = set()
+    for remote in _git(repo, "remote").splitlines():
+        there.update(_git(repo, "ls-remote", "--tags", remote).replace("\t", " ").splitlines())
+    here = _git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags").splitlines()
+    return [row.split(" ", 1)[1] for row in here if " " in row and row in there]
+
+
+def _is_secret(path: str, st: os.stat_result) -> bool:
+    name = os.path.basename(path)
+    if not _is_sensitive_ignored(name) or name in BROWSER_LISTS or st.st_size <= 2:  # Two bytes hold no secret.
+        return False
+    if not name.lower().endswith(".pem") or not stat.S_ISREG(st.st_mode) or st.st_size > 4 * NOTE_MAX_BYTES:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            text = fh.read()
+    except OSError:
+        return True
+    return b"-----BEGIN CERTIFICATE-----" not in text or b"PRIVATE" in text
+
+
+def _on_a_remote(repo: str) -> set[str]:
+    """The files of a clean, pushed repo that a new clone brings back: not the ignored ones, nor those git was told to
+    overlook."""
+    listed = _git(repo, "ls-files", "-v", "-z")
+    return {os.path.join(repo, row[2:]) for row in listed.split("\0") if row.startswith("H ")}
+
+
 def _inspect_session(path: str, root_dev: int, cutoff: float) -> tuple[str | None, int, list[str]]:
-    """Walk one session: (hold_reason or None, apparent bytes, note files to keep)."""
+    """Walk one session: (hold_reason or None, apparent bytes, files to keep)."""
     total = 0
-    notes: list[str] = []
+    found: dict[str, int] = {}
     repos: list[str] = []
     failed = False
 
@@ -131,22 +179,27 @@ def _inspect_session(path: str, root_dev: int, cutoff: float) -> tuple[str | Non
                 fst = os.lstat(fp)
             except OSError:
                 return ("unreadable-file", 0, [])
-            if not in_bulk and _is_sensitive_ignored(fn):
+            if not in_bulk and _is_secret(fp, fst):
                 return (f"sensitive-file:{fn}", 0, [])
             total += fst.st_size
             if in_bulk:
                 continue
             if fst.st_mtime > cutoff:
                 return ("recent-activity", 0, [])
-            if fst.st_size <= NOTE_MAX_BYTES and not os.path.islink(fp):
-                notes.append(fp)
+            found[fp] = fst.st_size
     if failed:
         return ("unreadable-dir-fail-closed", 0, [])
     for repo in repos:
         why = _repo_hold_reason(repo)
         if why:
             return (f"{why}:{os.path.relpath(repo, path)}", 0, [])
-    return (None, total, notes)
+    for repo in repos:
+        for fp in _on_a_remote(repo):
+            found.pop(fp, None)
+    large = sum(size for size in found.values() if size >= NOTE_MAX_BYTES)
+    if large * 2 > total:
+        return (f"large-files-nowhere-else:{large // NOTE_MAX_BYTES} MiB", 0, [])
+    return (None, total, list(found))
 
 
 def _keep_notes(session: str, notes: list[str]) -> str | None:
@@ -154,12 +207,21 @@ def _keep_notes(session: str, notes: list[str]) -> str | None:
         return None
     keep_dir = os.path.join(os.path.dirname(session), NOTES_DIRNAME)
     os.makedirs(keep_dir, mode=0o700, exist_ok=True)
-    dest = os.path.join(keep_dir, f"{os.path.basename(session)}.tar.gz")
+    first = dest = os.path.join(keep_dir, f"{os.path.basename(session)}.tar.gz")
+    again = 1
+    while os.path.lexists(dest):  # The same session was here before, and came back.
+        again += 1
+        dest = f"{first[:-len('.tar.gz')]}.{again}.tar.gz"
     tmp = dest + ".partial"
-    with tarfile.open(tmp, "w:gz") as tar:
-        for fp in notes:
-            tar.add(fp, arcname=os.path.relpath(fp, os.path.dirname(session)), recursive=False)
-    os.replace(tmp, dest)
+    try:
+        with tarfile.open(tmp, "w:gz") as tar:
+            for fp in notes:
+                tar.add(fp, arcname=os.path.relpath(fp, os.path.dirname(session)), recursive=False)
+        os.replace(tmp, dest)
+    except BaseException:  # A full disk: what is left of the archive goes, the session stays.
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     return dest
 
 
