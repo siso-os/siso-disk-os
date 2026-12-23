@@ -12,6 +12,23 @@
 
 Zero external Python dependencies (Python 3.11+ stdlib + `sqlite3` + optional 260-line host-compiled Linux C syscall helper).
 
+<!-- siso-bigger:start siso-disk-os. Written by bigger.py from bigger.json in SISO's platform repo. Edit it there, not here. -->
+## The bigger picture
+
+<a href="https://www.sisolabs.space/ecosystem/zoom/#siso-disk-os"><picture><source media="(max-width: 600px)" srcset="https://www.sisolabs.space/ecosystem/zoom/siso-disk-os-phone.svg"><img src="https://www.sisolabs.space/ecosystem/zoom/siso-disk-os.svg" width="820" alt="A slow zoom out from Disk OS, to the part of SISO it belongs to, to all seven parts, to every kind of business."></picture></a>
+
+Agents are going to run a lot of the world's businesses. They'll need software that's right, tools they can trust, and somewhere to look things up. We build those parts, in the open where we can, and each one makes the others better. The aim: any business says how it works, and gets a system of its own.
+
+| | Disk OS |
+|---|---|
+| **Where it fits** | One of seven tools in Agent Kit, which makes the agents good. |
+| **Today** | Shows what's filling a disk in milliseconds, frees the space without touching your work, and can undo a cleanup for 24 hours. |
+| **At 100 times the size** | A thousand agents share the same machines, and none of them can hurt another's work. |
+| **The impossible job** | Computers that look after themselves, however many agents are using them. |
+
+The last two rows are where we're heading, not what it does yet. [See how all the parts fit together](https://www.sisolabs.space/ecosystem/).
+<!-- siso-bigger:end -->
+
 ---
 
 ## Why `siso-disk` Exists
