@@ -97,6 +97,12 @@ class Policy:
     alarm: dict[str, Any] = field(default_factory=dict)
     # macOS: restart the system's file watcher once it holds this much memory. 0: never.
     file_watcher_limit_gib: float = 0.0
+    # Below this much free space finished copies go after a third of their quiet hours. The floor stays what holds jobs back.
+    aim_gib: float = 0.0
+    # macOS: folders of installed programs whose files are stored compressed (disk_os/compress.py, INV-36).
+    compress_folders: tuple[str, ...] = ()
+    # Partial clones whose old, large files go once the remote is proven to hold them (disk_os/thin.py, INV-37).
+    thin_clones: tuple[str, ...] = ()
     # Processors that heavy jobs share (disk_os/gate.py). Fewer than the machine has when something else always needs some.
     job_cores: float | None = None
     profile: str = ""
@@ -221,6 +227,9 @@ class Policy:
             finished_copies=finished,
             alarm=alarm,
             file_watcher_limit_gib=_num("file_watcher_limit_gib", 0.0, 0.0, 1024.0),
+            aim_gib=_num("aim_gib", 0.0, 0.0, 1024.0 * 1024.0),
+            compress_folders=_paths("compress_folders"),
+            thin_clones=_paths("thin_clones"),
             cold_tiers=raw.get("cold_tiers", {}),
             tmp_roots=_paths("tmp_roots"),
             tmp_classes=tuple(classes),
