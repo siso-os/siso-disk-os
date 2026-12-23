@@ -1400,7 +1400,9 @@ def main(argv: list[str] | None = None) -> int:
             lines = (int(floor * 1024**3), *alarm_lines(policy))
             # Clean first. The survey reads the whole disk, and on a crowded machine that once took over half an hour.
             # When free space falls under a line meanwhile, the survey stops and the guard starts over, so the alarm rings.
-            for _ in range(3):
+            # While finished copies are left, removing them comes before the survey. Deleting one can take minutes.
+            surveys, gone = 0, []
+            while True:
                 data = run_guard(
                     policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
                     index_db_path=db_path,
@@ -1408,8 +1410,14 @@ def main(argv: list[str] | None = None) -> int:
                 if args.apply:
                     left = detect_engine("/").fs_health("/").df_free_bytes
                     data["alarm"] = sound_alarm(policy, store, left, holders_in_words(db_path, policy, store))
+                found = data.get("finished") or {}
+                now, found["removed"] = found.get("removed", []), gone + found.get("removed", [])
+                gone = found["removed"]
+                if args.apply and data.get("below_floor") and found.get("stopped") and now:
+                    continue
                 snapshot = refresh_snapshot(policy, db_path, lines=lines) if args.apply else {"taken": False}
-                if not snapshot.get("space_fell"):
+                surveys += 1
+                if surveys == 3 or not snapshot.get("space_fell"):
                     break
             if snapshot["taken"]:
                 data["big_folders"] = report_big_folders(db_path, policy, store)

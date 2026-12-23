@@ -1,7 +1,9 @@
-// Public product page for SISO Disk OS (disk-os.sisolabs.space), matching apps/siso-background/wrangler.jsonc.
+// Public product page for SISO Disk OS (disk-os.sisolabs.space). `wrangler deploy` here prints the page, then publishes it.
+// The words are page.json, the moving pictures scenes.js; packages/labs-frame/page.mjs makes the page in public/, which git ignores.
 {
   "name": "siso-disk-os",
   "compatibility_date": "2026-11-04",
+  "build": { "command": "node ../../../../packages/labs-frame/page.mjs ." },
   "assets": { "directory": "public", "html_handling": "auto-trailing-slash" },
   "routes": [{ "pattern": "disk-os.sisolabs.space", "custom_domain": true }],
   "workers_dev": true

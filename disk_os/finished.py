@@ -30,6 +30,7 @@ from disk_os.scanner import (
 from disk_os.scratch import _present_locally, git_run, is_regenerable_rel
 
 ACTION = "FINISHED_COPY"
+HOURS = ("landed_hours", "joined_hours", "pushed_hours")
 INSTALLED = frozenset({"node_modules", ".venv", "__pycache__"})  # a package manager's own files: names mean nothing there
 MIDWAY = ("MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer", "rebase-merge",
           "rebase-apply", "index.lock")
@@ -140,6 +141,13 @@ def _landed(copy: str, branch: str, head: str, remote: str, listed: dict[str, st
     return f"refs/heads/{branch}" not in listed and head not in tips
 
 
+def _joined(copy: str, branch: str, head: str, remote: str, listed: dict[str, str]) -> bool:
+    """Taken into a later branch: another branch the remote still lists goes on from this commit. As above, only the wait."""
+    said = _git(copy, "for-each-ref", f"--contains={head}", "--format=%(objectname) %(refname:lstrip=3)", f"refs/remotes/{remote}")
+    rows = (row.split(" ", 1) for row in said.splitlines())
+    return any(tip != head and name != branch and f"refs/heads/{name}" in listed for tip, name in rows)
+
+
 def judge(copy: str, policy: Policy, store: LeaseStore, busy: set[str], sessions: set[str], services: set[str],
           asked: dict[str, dict[str, str]]) -> dict[str, Any]:
     """What to write down before the copy goes. Raises `Keep` with the reason when it must stay."""
@@ -179,8 +187,10 @@ def judge(copy: str, policy: Policy, store: LeaseStore, busy: set[str], sessions
                                  "--").strip() != "0":
         raise Keep("not-on-the-remote")
     landed = _landed(copy, branch, head, remote, listed)
-    if not landed and newest > (now - float(rule.get("pushed_hours", "inf")) * 3600) * 1e9:
-        raise Keep("pushed-but-not-landed")
+    joined = not landed and "joined_hours" in rule and _joined(copy, branch, head, remote, listed)
+    hours = float(rule["joined_hours"] if joined else rule.get("pushed_hours", "inf"))
+    if not landed and newest > (now - hours * 3600) * 1e9:
+        raise Keep("joined-but-not-landed" if joined else "pushed-but-not-landed")
     _only_rebuilt(copy, policy)
     return {"head_oid": head, "branch": branch, "remote": remote, "common": common, "landed": landed,
             "idle_hours": round((now - newest / 1e9) / 3600, 1)}
@@ -201,7 +211,7 @@ def _copies(roots: tuple[str, ...]) -> list[str]:
 def sooner(policy: Policy) -> Policy:
     """The rule for a machine short of space: a third of the quiet hours. What keeps work safe is the proof, not the wait."""
     rule = policy.finished_copies
-    return replace(policy, finished_copies={**rule, **{k: rule[k] / 3 for k in ("landed_hours", "pushed_hours") if k in rule}})
+    return replace(policy, finished_copies={**rule, **{k: rule[k] / 3 for k in HOURS if k in rule}})
 
 
 def sweep(policy: Policy, store: LeaseStore, apply: bool = False, limit: int = 40, budget_s: float = 300.0) -> dict[str, Any]:

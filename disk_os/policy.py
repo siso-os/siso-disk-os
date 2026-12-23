@@ -206,7 +206,7 @@ class Policy:
         owners = raw.get("owners") or {}
         finished = raw.get("finished_copies") or {}
         if finished:
-            hours = [finished.get("landed_hours"), finished.get("pushed_hours", 1)]
+            hours = [finished.get("landed_hours"), finished.get("joined_hours", 1), finished.get("pushed_hours", 1)]
             if not all(type(h) in (int, float) and h > 0 for h in hours):
                 raise ValueError("finished_copies needs landed_hours, and hours are numbers above zero")
         alarm = raw.get("alarm") or {}

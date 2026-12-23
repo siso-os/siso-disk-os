@@ -1,0 +1,50 @@
+{
+  "name": "Disk OS",
+  "url": "https://disk-os.sisolabs.space",
+  "repo": "siso-os/siso-disk-os",
+  "color": "#1fbf6b",
+  "tint": "#9df5be",
+  "summary": "stops coding agents filling and wrecking your disk",
+  "title": ["Agents fill your disk.", "This cleans it safely."],
+  "line": "Every coding agent leaves packages, builds and old copies behind. Disk OS clears what can be rebuilt and leaves your work alone.",
+  "front": {
+    "alt": "A glass box that stands for a disk. Orange blocks, which can be rebuilt, pile up around green blocks, which are your work. Cleaning lifts the orange ones out and sets blue finished copies aside. The green ones stay.",
+    "note": "Sample disk"
+  },
+  "does": {
+    "title": "Free space without the fear",
+    "pictures": [
+      { "title": "See what is filling it", "words": "The biggest folders, what grew since yesterday, and which files are holding a cleanup back.", "alt": "Towers for five folders on a sample disk. The tallest, node_modules, lights up as a scan passes.", "note": "Sample disk" },
+      { "title": "Clear only what comes back", "words": "Packages and build folders go once a copy sits idle. Code, unsaved edits and `.env` files stay.", "alt": "Three orange blocks lift out of a project and fade. Three green blocks, the code, edits and env file, stay." },
+      { "title": "Change your mind", "words": "Hold a finished copy for 24 hours instead of deleting it. One command puts it back.", "alt": "A blue block slides out of a row onto a ring of 24 lights. The lights go out one at a time, then the block returns." }
+    ]
+  },
+  "try": {
+    "title": "Would it delete this?",
+    "line": "Pick a file. The answers are the tool's real rules. The project is a sample.",
+    "alt": "Six sample files and folders on stands. Picking one shows whether Disk OS clears it, keeps it or holds it.",
+    "do": "With JavaScript on, you can pick a sample file here and see whether Disk OS would clear it, keep it or hold it."
+  },
+  "why": {
+    "title": "Cleaning by hand is a gamble",
+    "words": "We give each coding agent its own copy of a project. Every copy brings its own packages and builds, so the disk fills fast. The usual cleanup commands also delete ignored files, like `.env`, without a word. So we wrote one tool with a simple rule: if it can't prove something is safe to clear, it leaves it alone."
+  },
+  "install": {
+    "title": "Look first. Clean later.",
+    "needs": "Free and open source under MIT, for macOS and Linux. It needs Python 3.11 and git, and installs no Python packages.",
+    "steps": [
+      { "say": "get it", "run": "git clone https://github.com/siso-os/siso-disk-os.git\ncd siso-disk-os" },
+      { "say": "see how your disk is doing, and what is filling it", "run": "./bin/siso-disk doctor\n./bin/siso-disk scan --fast\n./bin/siso-disk top" },
+      { "say": "preview a cleanup; nothing is deleted without --apply", "run": "./bin/siso-disk autopilot" },
+      { "say": "to hold finished copies, name a list of folders it must never move (it can be empty)", "run": "touch ~/never-move.md\nexport SISO_MOVE_GUARD_DECISIONS=~/never-move.md" }
+    ],
+    "prompt": "Set up Disk OS for me from https://github.com/siso-os/siso-disk-os. Read its README first. Run doctor, scan --fast and top, and tell me in plain words what is filling my disk. Then preview a cleanup with autopilot and show me the list. Don't use --apply until I say yes."
+  },
+  "more": [
+    { "ask": "What if it meets a folder it doesn't know?", "say": "It leaves it alone. A folder no rule covers is only reported, never cleared." },
+    { "ask": "What if an agent is still working in a copy?", "say": "It leaves the whole copy alone. An agent can say it is using a copy, and Disk OS also looks for programs that have it open." },
+    { "ask": "Can everything be undone?", "say": "No. A finished copy you hold can be put back for 24 hours. Holding needs one setting first: a list of folders Disk OS must never move, which can be empty. Packages and build folders are deleted, and you get them back by installing or building again." },
+    { "ask": "Does it run by itself?", "say": "It can. `siso-disk install-agent` sets up a regular cleanup on macOS or Linux, using a settings file that you own. Without that file it refuses to clean on its own." }
+  ],
+  "links": [{ "label": "The safety rules", "href": "https://github.com/siso-os/siso-disk-os/blob/main/INVARIANTS.md" }]
+}
