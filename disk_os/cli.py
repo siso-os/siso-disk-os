@@ -1401,7 +1401,7 @@ def main(argv: list[str] | None = None) -> int:
             # Clean first. The survey reads the whole disk, and on a crowded machine that once took over half an hour.
             # When free space falls under a line meanwhile, the survey stops and the guard starts over, so the alarm rings.
             # While finished copies are left, removing them comes before the survey. Deleting one can take minutes.
-            surveys, gone = 0, []
+            surveys, gone, did = 0, [], {}
             while True:
                 data = run_guard(
                     policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
@@ -1411,14 +1411,20 @@ def main(argv: list[str] | None = None) -> int:
                     left = detect_engine("/").fs_health("/").df_free_bytes
                     data["alarm"] = sound_alarm(policy, store, left, holders_in_words(db_path, policy, store))
                 found = data.get("finished") or {}
-                now, found["removed"] = found.get("removed", []), gone + found.get("removed", [])
-                gone = found["removed"]
+                now = found.get("removed", [])
+                gone += now
+                did.update({part: data[part] for part in ("finished", "autopilot") if data.get(part)})
                 if args.apply and data.get("below_floor") and found.get("stopped") and now:
                     continue
                 snapshot = refresh_snapshot(policy, db_path, lines=lines) if args.apply else {"taken": False}
                 surveys += 1
                 if surveys == 3 or not snapshot.get("space_fell"):
                     break
+            data.update(did)  # the last round often has nothing due: what the earlier ones did belongs in the report
+            if "finished" in did:
+                data["finished"]["removed"] = gone
+            if "autopilot" in did:
+                data["action"] = "escalated-autopilot"
             if snapshot["taken"]:
                 data["big_folders"] = report_big_folders(db_path, policy, store)
             data["snapshot"] = snapshot

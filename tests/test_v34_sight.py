@@ -457,6 +457,22 @@ class Guard(Folder):
         self.assertEqual(rounds(more, short=False), (1, 1, ["a", "b"]))
         self.assertEqual(rounds(more, apply=False), (1, 0, ["a", "b"]))
 
+    def test_the_log_tells_what_every_round_did_not_only_the_last(self) -> None:
+        room = {"free_bytes": 1, "floor_bytes": 1, "below_floor": True}
+        swept = {"enabled": True, "apply": True, "kept": {"used-lately": 4}, "removed": [
+            {"path": "/copies/gone", "branch": "b", "idle_hours": 3, "op_id": "op_1"}]}
+        big = {"mode": "apply", "net_free_bytes": 5, **dict.fromkeys((
+            "total_reclaimed_bytes", "df_free_before_bytes", "df_free_after_bytes", "git_garbage_reclaimed_bytes", "dedupe_bytes"), 6)}
+        answers = [{**room, "action": "escalated-autopilot", "finished": swept, "autopilot": big},
+                   {**room, "action": "cooldown"}]
+        out = io.StringIO()
+        with mock.patch.object(cli, "refresh_snapshot", side_effect=[{"taken": False, "space_fell": True}, {"taken": False}]), \
+             mock.patch.object(cli, "sound_alarm", return_value=None), mock.patch.object(cli, "run_guard", side_effect=answers), \
+             mock.patch.object(cli, "external_scan", return_value=False), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["guard", "--db", f"{self.top}/i.sqlite", "--state-db", f"{self.top}/s.sqlite", "--apply"]), 0)
+        for words in ("action=escalated-autopilot", "FINISHED COPIES: removed 1. Staying: 4 used-lately.", "siso-disk undo op_1", "net-free=5 B"):
+            self.assertIn(words, out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
