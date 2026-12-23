@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from disk_os.btrfs import detect_engine
+from disk_os.fs_ops import run_lock
 from disk_os.holders import surveys
 from disk_os.policy import Policy
 from disk_os.sight import SpaceFell, survey
@@ -946,7 +947,7 @@ SNAPSHOT_MISSING_S = 3 * 3600
 def refresh_snapshot(policy: Policy, db_path: str, issues_path: str | None = None, lines: tuple[int, ...] = ()
                      ) -> dict[str, Any]:
     """Take a whole-disk snapshot when the newest is an hour old. With none for three hours, open an issue that says why.
-    A quick scan in between is no whole one.
+    A quick scan in between is no whole one. One process at a time: two at once slow each other down.
 
     `space_fell`: free space fell under one of `lines` meanwhile, so cleaning is more urgent than measuring."""
     def age() -> float:
@@ -958,9 +959,14 @@ def refresh_snapshot(policy: Policy, db_path: str, issues_path: str | None = Non
 
     out: dict[str, Any] = {"taken": False}
     try:
-        if age() < SNAPSHOT_EVERY_S:
-            return out
-        scan = run_scan(policy, db_path=db_path, fast=True, whole=True, lines=lines)
+        with contextlib.ExitStack() as alone:
+            try:
+                alone.enter_context(run_lock(os.path.join(os.path.dirname(db_path), "survey.lock"), wait=False))
+            except BlockingIOError as exc:
+                raise OSError("another process is taking one now") from exc
+            if age() < SNAPSHOT_EVERY_S:
+                return out
+            scan = run_scan(policy, db_path=db_path, fast=True, whole=True, lines=lines)
         out.update(taken=True, id=scan["snapshot_id"], seconds=scan["whole_disk_seconds"])
         auto_resolve_cleared_fingerprints(set(), ("index:",), issues_path)
         return out

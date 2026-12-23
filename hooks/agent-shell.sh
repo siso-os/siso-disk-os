@@ -6,7 +6,7 @@
 # To switch it off, take that line away, or set SISO_DISK_JOB=1 for one command.
 _siso_disk_wait() {
   local text="${BASH_EXECUTION_STRING:-${ZSH_EXECUTION_STRING:-}}" line=
-  [ -n "$text" ] && [ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}" ] && [ -z "${SISO_DISK_JOB:-}" ] || return 0
+  [ -n "$text" ] && [ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${ANTIGRAVITY_AGENT:-}" ] && [ -z "${SISO_DISK_JOB:-}" ] || return 0
   while IFS= read -r line; do
     line="${line:0:4000}"  # Bash takes seconds over a line of 200 KB.
     case $line in

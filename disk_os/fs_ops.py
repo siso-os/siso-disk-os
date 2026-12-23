@@ -305,12 +305,13 @@ def _posix_safe_rmdir_beneath(
 
 
 @contextlib.contextmanager
-def run_lock(lock_path: str) -> Iterator[None]:
-    """Exclusive process lock preventing concurrent reconcile/autopilot/mutator races (P1-5)."""
+def run_lock(lock_path: str, wait: bool = True) -> Iterator[None]:
+    """Exclusive process lock preventing concurrent reconcile/autopilot/mutator races (P1-5).
+    With `wait` off, BlockingIOError when another process holds it."""
     os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         try:
