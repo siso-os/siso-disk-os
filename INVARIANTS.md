@@ -42,3 +42,9 @@ Every invariant below exists because a live filesystem check or adversarial revi
   starts without room for the merged pack.
 - **INV-35 (File watcher, macOS)** The one system process Disk OS restarts is the file watcher `fseventsd`, only over the policy's
   `file_watcher_limit_gib`, at most every three hours, and only with TERM. A failed restart opens an issue and nothing stronger is tried.
+- **INV-36 (Stored compressed, macOS)** Only folders named in the policy's `compress_folders`. A file is swapped for its compressed copy
+  only when both hold the same bytes, mode, owner and time, and the file did not change meanwhile. Files that are open, shared with a clone,
+  linked twice, under a day old or inside an app stay as they are, and no link is followed. See `tests/test_v43_keep_space.py`.
+- **INV-37 (Thin clones)** Only `blob:none` clones named in the policy's `thin_clones`. A large file leaves only when it was downloaded,
+  the remote, asked now, lists a commit that contains it, and no ref of ours, working copy, index or commit of the last 14 days uses it.
+  The new pack must hold exactly what stays, and pass `git verify-pack`, before an old pack goes. A store that another clone borrows from is held.

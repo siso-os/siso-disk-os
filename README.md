@@ -140,6 +140,16 @@ A clean-up also merges small git packs where git's own tidying is off (`gc.auto=
 Partial clones pile them up fast: asked about a commit it lacks, git downloads that commit's whole history again. A
 script that asks about many commits should set `GIT_NO_LAZY_FETCH=1`. Preview with `siso-disk git-garbage`.
 
+Three more settings keep a machine from filling up again. All are off until the policy names them:
+
+- `"aim_gib": 50`: below this much free space, finished working copies go after a third of their quiet hours. The floor
+  stays lower, because it is also what holds new jobs back.
+- `"thin_clones": ["~/repos/big"]`: once a week, files of 100 KB or more that nothing here uses any more leave a partial
+  clone, if its remote is proven to hold them. Git downloads one again when asked. Preview with `siso-disk git-garbage`.
+- `"compress_folders": ["/opt/homebrew/Cellar"]` (macOS): each night, new files of installed programs are stored
+  compressed. Programs read them as before, on about a third of the disk. Preview with `siso-disk compress`. To undo it:
+  `ditto --nohfsCompression <folder> <new folder>`, then swap the two.
+
 The `phases` object in a maintenance summary reports elapsed milliseconds and signed root free-space movement per
 stage. Use these observations to identify expensive stages. Concurrent writes count toward the movement, so it cannot
 establish which process caused a change. A missing sample makes the two neighbouring changes unknown.

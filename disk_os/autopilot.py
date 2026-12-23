@@ -13,6 +13,7 @@ from typing import Any
 
 from disk_os.archive import ArchiveError
 from disk_os.btrfs import detect_engine
+from disk_os.compress import compress_folders
 from disk_os.dedupe import dedupe_policy_groups
 from disk_os.ephemeral import prune_ephemeral_sessions
 from disk_os.fs_ops import FsOpError, run_lock, safe_rmdir_beneath
@@ -31,6 +32,7 @@ from disk_os.mutator import (
 from disk_os.dup_repos import audit_duplicate_repos
 from disk_os.optimize_audit import git_pack_churn_findings
 from disk_os.packs import merge_small_packs
+from disk_os.thin import thin_clones
 from disk_os.policy import Policy
 from disk_os.pressure import collect_memory, memory_pressure_reasons
 from disk_os.reapers import (
@@ -882,7 +884,18 @@ def run_autopilot(
         except OSError as exc:
             step_errors.append(f"git-packs:{exc}")
         step_errors += [f"git-packs:{r['path']}:{r['error']}" for r in merged["repos"] if "error" in r]
+        thinned: dict[str, Any] = {"repos": [], "freed_bytes": 0}
+        if apply and policy.thin_clones and _due(store, THIN_STAMP, 7 * 86400.0):
+            thinned = thin_clones(policy, store, dry_run=False)
+            step_errors += [f"thin:{r['path']}:{r['error']}" for r in thinned["repos"] if "error" in r]
         finish("git")
+        squeezed: dict[str, Any] = {"folders": [], "freed_bytes": 0}
+        if apply and policy.compress_folders:
+            try:
+                squeezed = compress_folders(policy, store, dry_run=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                step_errors.append(f"compress:{exc}")
+            finish("compress")
         dd_res: dict[str, Any] = {"groups": [], "deduped_bytes": 0, "candidate_bytes": 0}
         # A full comparison is optional and can run for 15 minutes. Keep the cheaper tiers available
         # when pressure is high. Defer only this pass, without treating skipped bytes as savings.
@@ -1024,7 +1037,7 @@ def run_autopilot(
         total_reclaimed = (
             sum(p.get("logical_bytes", 0) for p in purged_ops)
             + l1_res["reclaimed_bytes"] + eph_res["reclaimed_bytes"] + hib_bytes_total + git_res["reclaimed_bytes"]
-            + merged["freed_bytes"]
+            + merged["freed_bytes"] + thinned["freed_bytes"] + squeezed["freed_bytes"]
             + int(scr_res.get("reclaimed_bytes", 0)) + int(tmp_res.get("reaped_bytes", 0))
         )
         summary = {
@@ -1037,6 +1050,8 @@ def run_autopilot(
             "git_garbage_reclaimed_bytes": git_res["reclaimed_bytes"],
             "git_packs_merged": sum(r["packs"] - r.get("packs_after", 1) for r in merged["repos"]),
             "git_packs_freed_bytes": merged["freed_bytes"],
+            "thinned_bytes": thinned["freed_bytes"],
+            "compressed_bytes": squeezed["freed_bytes"],
             "dedupe_bytes": dd_bytes,
             "dedupe_deferred_for": deferred,
             "dedupe_bytes_note": "logical upper bound; see df_free_after_bytes",
@@ -1115,6 +1130,7 @@ TMP_GUARD_STAMP = "guard-last-tmp-sweep"
 FINISHED_STAMP = "guard-last-finished-copies"
 ALARM_STAMP = "guard-alarm-told"
 WATCHER_STAMP = "guard-last-file-watcher-restart"
+THIN_STAMP = "last-thin-clones"
 ALARM_CLEARS_ABOVE = 5 * 1024**3
 
 
@@ -1282,8 +1298,8 @@ def run_guard(
     nothing and nothing new has become old enough to touch, the cycle is skipped, and the low-space issue says who
     holds the disk instead.
 
-    First of all, whatever the floor says, finished working copies go (INV-33), once an hour; below the floor after a
-    third of their quiet hours.
+    First of all, whatever the floor says, finished working copies go (INV-33), once an hour; below the floor, or below
+    the policy's `aim_gib`, after a third of their quiet hours.
 
     Independently, a tmpfs `tmp_roots` entry at or above `tmp_pressure_pct` triggers a tmp-only sweep with
     lowered age gates under its own 15-minute cooldown (INV-25).
@@ -1296,7 +1312,8 @@ def run_guard(
         out["file_watcher"] = guard_file_watcher(policy, store, apply, issues_path)
     if policy.finished_copies and (not apply or _due(store, FINISHED_STAMP, 3600.0)):
         with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-            out["finished"] = sweep_finished(finished.sooner(policy) if free < floor_b else policy, store, apply, issues_path)
+            short = free < max(floor_b, int(policy.aim_gib * 1024**3))
+            out["finished"] = sweep_finished(finished.sooner(policy) if short else policy, store, apply, issues_path)
         if apply and out["finished"].get("stopped"):  # there is more to do: the next guard goes on instead of waiting
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(os.path.dirname(store.db_path), FINISHED_STAMP))

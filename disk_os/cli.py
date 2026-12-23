@@ -17,6 +17,7 @@ from disk_os import finished
 from disk_os.autopilot import holders_in_words, optimize_audit, report_big_folders, run_autopilot, run_guard, sound_alarm, sweep_finished
 from disk_os.capacity import Workload, capacity, gib_bytes, run as run_budgeted, thousandths
 from disk_os.clones import unique_usage
+from disk_os.compress import compress_folders
 from disk_os.dedupe import dedupe_group, dedupe_policy_groups
 from disk_os.dup_repos import audit_duplicate_repos
 from disk_os.reapers import (
@@ -46,6 +47,7 @@ from disk_os.mutator import (
     undo_quarantine,
 )
 from disk_os.packs import merge_small_packs
+from disk_os.thin import thin_clones
 from disk_os.policy import Policy
 from disk_os.pressure import collect_cpu, collect_pressure
 from disk_os.scratch import adopt_scratch, discover_scratch_entries, sweep_scratch
@@ -813,6 +815,13 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         for r in data["packs"]["repos"]:
             done = f"{r['packs_after']} left, {format_bytes(r['freed_bytes'])} freed" if "packs_after" in r else "to merge"
             print(f"  {r['packs']} small packs, {format_bytes(r['bytes'])}: {done}  {r['path']}  {r.get('error', '')}".rstrip())
+        for r in data["thin"]["repos"]:
+            print(f"  {r.get('files', 0)} old large files the remote holds, {format_bytes(r.get('bytes', 0))}: "
+                  f"{r.get('error') or r.get('held') or ('gone' if 'freed_bytes' in r else 'can go')}  {r['path']}")
+    elif cmd == "compress":
+        for r in data["folders"]:
+            did = f"{format_bytes(r['freed_bytes'])} freed" if not data["dry_run"] else "not compressed yet"
+            print(f"  {r['files']} files, {format_bytes(r['bytes'])}: {r.get('skipped') or did}  {r['path']}  {r.get('stopped', '')}".rstrip())
     elif cmd == "scratch":
         if "archived_to" in data:
             print(f"SCRATCH ADOPT [{elapsed_ms}ms]: {data['path']} -> {data['archived_to']}")
@@ -1122,9 +1131,11 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Working copies whose commit is on the remote with nothing unsaved (dry-run by default)")
     p_fc.add_argument("--apply", action="store_true", help="Remove them; `undo OP_ID` brings one back")
 
-    p_gg = sub.add_parser("git-garbage", parents=[common], help="Abandoned git temp files, and many small packs to merge, under policy git_garbage_roots")
+    p_gg = sub.add_parser("git-garbage", parents=[common], help="Abandoned git temp files, small packs to merge, and old large files a remote holds (policy thin_clones)")
     p_gg.add_argument("--apply", action="store_true")
     p_gg.add_argument("--min-age-hours", type=float, default=24.0)
+    p_co = sub.add_parser("compress", parents=[common], help="Store installed programs compressed (macOS), under policy compress_folders")
+    p_co.add_argument("--apply", action="store_true")
 
     p_dup = sub.add_parser(
         "duplicate-repos",
@@ -1449,6 +1460,13 @@ def main(argv: list[str] | None = None) -> int:
             with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
                 data = prune_git_garbage(policy, store, min_age_hours=args.min_age_hours, dry_run=not args.apply)
                 data["packs"] = merge_small_packs(policy, store, dry_run=not args.apply)
+                data["thin"] = thin_clones(policy, store, dry_run=not args.apply)
+        elif args.command == "compress":
+            store = LeaseStore(state_db)
+            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = compress_folders(policy, store, dry_run=not args.apply)
+            if not policy.compress_folders:
+                hints.append("Name folders of installed programs in the policy's `compress_folders` to switch this on.")
         elif args.command == "duplicate-repos":
             if args.apply and policy.policy_source == "builtin-default":
                 raise SafetyRefusal("refused duplicate-repos --apply without an explicit policy.json", 2)
