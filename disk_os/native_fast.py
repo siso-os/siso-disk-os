@@ -23,6 +23,7 @@ _COMPILE_TIMEOUT_S = 30.0
 _VERSION_TIMEOUT_S = 5.0
 _BUILD_LOCK = threading.Lock()
 _BIN_CACHE: dict[tuple[str, str], str] = {}
+_SHA_BIN_CACHE: dict[tuple[str, str, str], str] = {}
 
 
 def _os_tag() -> str:
@@ -107,6 +108,7 @@ def ensure_native_bin(source_path: str | None = None, *, build: bool = True) -> 
     bin_name = f"siso-disk-native-{os_name}-{arch_name}-{sha16}"
     target = os.path.join(target_dir, bin_name)
     cache_key = (target, sha16)
+    sha_key = (os_name, arch_name, sha16)
 
     # Lock-free warm cache hit: atomic os.replace guarantees the cached binary already passed --version.
     cached = _BIN_CACHE.get(cache_key)
@@ -114,7 +116,11 @@ def ensure_native_bin(source_path: str | None = None, *, build: bool = True) -> 
         return cached
     if _is_warm_binary(target):
         _BIN_CACHE[cache_key] = target
+        _SHA_BIN_CACHE[sha_key] = target
         return target
+    sha_cached = _SHA_BIN_CACHE.get(sha_key)
+    if sha_cached and _is_warm_binary(sha_cached):
+        return sha_cached
     if not build:
         return None
 
@@ -124,7 +130,11 @@ def ensure_native_bin(source_path: str | None = None, *, build: bool = True) -> 
             return cached
         if _is_warm_binary(target):
             _BIN_CACHE[cache_key] = target
+            _SHA_BIN_CACHE[sha_key] = target
             return target
+        sha_cached = _SHA_BIN_CACHE.get(sha_key)
+        if sha_cached and _is_warm_binary(sha_cached):
+            return sha_cached
 
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
         if not cc:
@@ -161,6 +171,7 @@ def ensure_native_bin(source_path: str | None = None, *, build: bool = True) -> 
                 return None
             os.replace(tmp_out, target)
             _BIN_CACHE[cache_key] = target
+            _SHA_BIN_CACHE[sha_key] = target
             return target
         except (OSError, subprocess.SubprocessError):
             return None
@@ -249,6 +260,8 @@ def native_live_procs(
     exclude_self_pid: int | None = None,
     budget_ms: int = 2500,
     timeout_s: float = 4.0,
+    *,
+    build: bool = True,
 ) -> dict[str, Any] | None:
     """Native /proc (Linux) & libproc (macOS) live process, fd, map, argv, unlinked & browser probe."""
     cmd = ["live-procs", "--budget-ms", str(max(0, int(budget_ms)))]
@@ -256,9 +269,21 @@ def native_live_procs(
         cmd.append("--include-fds")
     if include_maps:
         cmd.append("--include-maps")
+    seen_prefs: set[str] = set()
     for pref in map_prefixes:
-        if pref:
-            cmd.extend(["--map-prefix", os.path.expanduser(pref)])
+        if not pref:
+            continue
+        expanded = os.path.expanduser(pref)
+        candidates = [expanded]
+        real = os.path.realpath(expanded)
+        if real and real != expanded:
+            if expanded.endswith(os.sep) and not real.endswith(os.sep):
+                real += os.sep
+            candidates.append(real)
+        for cand in candidates:
+            if cand not in seen_prefs:
+                seen_prefs.add(cand)
+                cmd.extend(["--map-prefix", cand])
     if include_argv:
         cmd.append("--include-argv")
     if include_unlinked:
@@ -267,7 +292,7 @@ def native_live_procs(
         cmd.append("--include-browsers")
     if exclude_self_pid is not None and int(exclude_self_pid) > 0:
         cmd.extend(["--exclude-self-pid", str(int(exclude_self_pid))])
-    data = _run_json(cmd, timeout_s=timeout_s)
+    data = _run_json(cmd, timeout_s=timeout_s, build=build)
     return data if isinstance(data, dict) else None
 
 
@@ -432,6 +457,7 @@ def native_walk(
     budget_ms: int | None = None,
     stop_below_free: int | None = None,
     mem_limit_mib: int | None = None,
+    build: bool = True,
 ) -> dict[str, Any] | None:
     """Run one-pass native filesystem walk with hardlink/clone dedup, region folding, and guards."""
     expanded = os.path.expanduser(root)
@@ -456,7 +482,7 @@ def native_walk(
         cmd.extend(["--stop-below-free", str(max(0, int(stop_below_free)))])
     if mem_limit_mib is not None:
         cmd.extend(["--mem-limit-mib", str(max(0, int(mem_limit_mib)))])
-    data = _run_json(cmd, timeout_s=timeout_s, ok_codes=(0, 28))
+    data = _run_json(cmd, timeout_s=timeout_s, ok_codes=(0, 28), build=build)
     return data if isinstance(data, dict) else None
 
 

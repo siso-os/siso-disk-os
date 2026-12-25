@@ -5647,6 +5647,9 @@ static void live_procs_collect_linux(const live_procs_opts_t *opts, live_procs_r
 #endif
 
 #if defined(__APPLE__)
+#ifndef PROC_PIDREGIONPATHINFO2
+#define PROC_PIDREGIONPATHINFO2 22
+#endif
 static bool darwin_is_sys_skip(const char *p) {
     return strncmp(p, "/System/", 8) == 0 ||
            strncmp(p, "/usr/", 5) == 0 ||
@@ -5852,7 +5855,7 @@ static void live_procs_collect_darwin(const live_procs_opts_t *opts, live_procs_
             }
         }
 
-        /* Memory-mapped files via PROC_PIDREGIONPATHINFO */
+        /* Memory-mapped files via PROC_PIDREGIONPATHINFO2 (vnode-backed regions only, matching lsof -d txt) */
         if (opts->include_maps && !res->truncated) {
             uint64_t addr = 0;
             for (int rstep = 0; rstep < 4096; rstep++) {
@@ -5862,7 +5865,7 @@ static void live_procs_collect_darwin(const live_procs_opts_t *opts, live_procs_
                 }
                 struct proc_regionwithpathinfo rpi;
                 memset(&rpi, 0, sizeof(rpi));
-                int rv = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, addr, &rpi, (int)sizeof(rpi));
+                int rv = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO2, addr, &rpi, (int)sizeof(rpi));
                 if (rv != (int)sizeof(rpi)) break;
                 const char *mp = rpi.prp_vip.vip_path;
                 if (mp[0] == '/') {
@@ -5874,6 +5877,7 @@ static void live_procs_collect_darwin(const live_procs_opts_t *opts, live_procs_
                         strset_insert(&res->mapped_paths, mp);
                     }
                 }
+                if (rpi.prp_prinfo.pri_size == 0) break;
                 uint64_t next = rpi.prp_prinfo.pri_address + rpi.prp_prinfo.pri_size;
                 if (next <= addr) break;
                 addr = next;

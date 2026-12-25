@@ -125,9 +125,10 @@ class LinuxLowerTests(unittest.TestCase):
                     patch.object(usage, "scheduled", return_value=True), \
                     patch.object(usage, "lower", return_value=2):
                 usage.watch(policy, tmp, True, issues_path)
+                expected_hint = usage.lower_undo_hint("nightly-index")
             issues = list_issues("open", "local", issues_path)
             self.assertEqual(len(issues), 1)
-            self.assertIn(usage.lower_undo_hint("nightly-index"), issues[0]["detail"])
+            self.assertIn(expected_hint, issues[0]["detail"])
 
 
 class BurstAndAccountingTests(unittest.TestCase):

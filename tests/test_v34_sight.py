@@ -262,7 +262,7 @@ class PlainWalk(Folder):
 
     def test_the_rows_add_up_to_the_disk(self) -> None:
         write(f"{self.top}/a/file", MIB)
-        with mock.patch.object(sight.sys, "platform", "linux"), mock.patch.dict(os.environ, HOME=self.top), \
+        with mock.patch.object(sight.sys, "platform", "linux"), mock.patch.dict(os.environ, HOME=self.top, XDG_CACHE_HOME=""), \
                 mock.patch.object(sight, "LEAST", 1):
             out = sight.survey()
         disk = os.statvfs(self.top)

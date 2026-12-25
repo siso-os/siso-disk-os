@@ -310,7 +310,8 @@ class RouterTests(unittest.TestCase):
 
 class ProposeTests(unittest.TestCase):
     def test_propose_is_read_only_and_covers_all_sources(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = os.path.realpath(raw_tmp)
             cache_dir = os.path.join(tmp, ".cache")
             state_dir = os.path.join(tmp, ".local", "state")
             os.makedirs(cache_dir)

@@ -476,6 +476,20 @@ def prune_ephemeral_sessions(
     budget_s: float | None = DEFAULT_EPHEMERAL_BUDGET_S,
 ) -> dict[str, Any]:
     """Reap idle agent-session scratch dirs under declared `ephemeral_roots`."""
+    sessions = discover_sessions(policy)
+    if not sessions:
+        return {
+            "dry_run": dry_run,
+            "pruned_count": 0,
+            "reclaimed_bytes": 0,
+            "pruned": [],
+            "held": [],
+            "held_count": 0,
+            "hibernated_bulk_count": 0,
+            "hibernated_bulk_bytes": 0,
+            "hibernated_bulk": [],
+            "truncated": False,
+        }
     cutoff = time.time() - min_idle_hours * 3600.0
     deadline = (time.monotonic() + budget_s) if (budget_s is not None and budget_s > 0) else None
     my_uid = os.getuid()
@@ -493,7 +507,7 @@ def prune_ephemeral_sessions(
     remotes: dict[str, Any] = {}
     stop = time.monotonic() + RESCUE_BUDGET_S
 
-    for session in discover_sessions(policy):
+    for session in sessions:
         if deadline is not None and time.monotonic() > deadline:
             truncated = True
             break

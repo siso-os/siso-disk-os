@@ -312,7 +312,8 @@ class TestEmergencyNativePrunes(unittest.TestCase):
         pol = self._policy((("bad-cmd",), ("slow-cmd",), ("good-cmd",)), below_gib=25.0)
         with mock.patch.object(autopilot, "detect_engine", return_value=_fake_engine(20 * GIB)), \
              mock.patch.object(autopilot, "discover_worktrees", return_value=[]), \
-             mock.patch.object(autopilot, "reap_orphaned_headless_browsers", return_value={"detected_count": 0}):
+             mock.patch.object(autopilot, "reap_orphaned_headless_browsers", return_value={"detected_count": 0}), \
+             mock.patch.object(autopilot, "optimize_audit", return_value={"findings": [], "finding_count": 0, "estimated_reclaim_bytes": 0}):
             with mock.patch.object(autopilot.subprocess, "run") as sp_run:
                 dry = autopilot.run_autopilot(
                     pol, self.store, apply=False, file_issues=False,
