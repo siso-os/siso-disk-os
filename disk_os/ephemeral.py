@@ -59,6 +59,48 @@ BULK_DIRS = frozenset(
 )
 
 
+# Strictly regenerable dep/build/browser cache dirs safe to hibernate inside idle HELD sessions (never .git).
+HIBERNATABLE_SESSION_BULK_DIRS = frozenset(
+    {"node_modules", ".next", ".turbo", ".pnpm-store", ".venv", ".cache", "__pycache__",
+     "GPUPersistentCache", "GPUCache", "GrShaderCache", "GraphiteDawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+     "ShaderCache", "Code Cache", "Cache_Data"}
+)
+MIN_HELD_BULK_BYTES = 1024 * 1024  # 1 MiB minimum before hibernating a held session's bulk cache dir.
+DEFAULT_EPHEMERAL_BUDGET_S = 45.0
+
+
+def _is_bare_git_repo(path: str) -> bool:
+    """True for a standalone bare git repository dir (not a `.git` subdir inside a worktree)."""
+    if os.path.basename(path) == ".git":
+        return False
+    return (
+        os.path.isfile(os.path.join(path, "HEAD"))
+        and os.path.isdir(os.path.join(path, "objects"))
+        and os.path.isdir(os.path.join(path, "refs"))
+    )
+
+
+def _bare_repo_has_external_remote(repo: str, session_real: str) -> bool:
+    """True iff `repo` has at least one configured remote outside `session_real`."""
+    remotes = [r.strip() for r in _git(repo, "remote").splitlines() if r.strip()]
+    if not remotes or remotes == ["\0error"]:
+        return False
+    sess_prefix = session_real.rstrip(os.sep) + os.sep
+    for remote in remotes:
+        url = _git(repo, "remote", "get-url", remote)
+        if not url or url == "\0error":
+            continue
+        if "://" in url and not url.startswith("file://"):
+            return True
+        if ":" in url and not url.startswith("/") and not url.startswith("."):
+            return True  # SCP-style SSH remote (e.g. git@host:org/repo.git)
+        local = url[len("file://"):] if url.startswith("file://") else url
+        resolved = os.path.realpath(local if os.path.isabs(local) else os.path.join(repo, local))
+        if resolved != session_real and not resolved.startswith(sess_prefix):
+            return True
+    return False
+
+
 # What Chromium writes into every new profile. Nothing a person typed, and no sign-in.
 BROWSER_LISTS = frozenset({"first_party_sets.db", "heavy_ad_intervention_opt_out.db", "declarative_performance_observer.db"})
 
@@ -78,7 +120,7 @@ def _git(repo: str, *args: str) -> str:
     return out.stdout.strip()
 
 
-def _repo_hold_reason(repo: str) -> str | None:
+def _repo_hold_reason(repo: str, *, is_bare: bool = False) -> str | None:
     """None only when everything recoverable in `repo` already lives on a remote (INV-15).
 
     Holds on: tracked changes, untracked non-ignored files, any stash, and commits reachable from HEAD (even
@@ -86,19 +128,20 @@ def _repo_hold_reason(repo: str) -> str | None:
     """
     if _git(repo, "rev-parse", "--git-dir") == "\0error":
         return None  # broken or foreign .git: nothing recoverable through git
-    status = _git(repo, "status", "--porcelain", "--untracked-files=normal")
-    if status == "\0error":
-        return "git-status-failed"
-    lines = [ln for ln in status.splitlines() if ln.strip()]
-    if any(not ln.startswith("??") for ln in lines):
-        return "dirty-tracked-changes"
-    if lines:
-        return "untracked-files"
-    stash = _git(repo, "stash", "list")
-    if stash == "\0error":
-        return "git-stash-list-failed"
-    if stash:
-        return "stash-entries"
+    if not is_bare:
+        status = _git(repo, "status", "--porcelain", "--untracked-files=normal")
+        if status == "\0error":
+            return "git-status-failed"
+        lines = [ln for ln in status.splitlines() if ln.strip()]
+        if any(not ln.startswith("??") for ln in lines):
+            return "dirty-tracked-changes"
+        if lines:
+            return "untracked-files"
+        stash = _git(repo, "stash", "list")
+        if stash == "\0error":
+            return "git-stash-list-failed"
+        if stash:
+            return "stash-entries"
     has_head = _git(repo, "rev-parse", "--verify", "-q", "HEAD") not in ("", "\0error")
     has_refs = _git(repo, "for-each-ref", "--count=1", "refs/heads", "refs/tags") not in ("", "\0error")
     if not has_head and not has_refs:
@@ -156,6 +199,7 @@ def _inspect_session(path: str, root_dev: int, cutoff: float) -> tuple[str | Non
     total = 0
     found: dict[str, int] = {}
     repos: list[str] = []
+    bare_repos: list[str] = []
     failed = False
 
     def _on_err(_err: OSError) -> None:
@@ -174,6 +218,8 @@ def _inspect_session(path: str, root_dev: int, cutoff: float) -> tuple[str | Non
                 return ("unreadable-subdir", 0, [])
         if not in_bulk and (".git" in dirs or ".git" in files):
             repos.append(cur)
+        elif not in_bulk and cur != path and _is_bare_git_repo(cur) and _bare_repo_has_external_remote(cur, path):
+            bare_repos.append(cur)
         for d in dirs:
             dp = os.path.join(cur, d)
             try:
@@ -202,13 +248,138 @@ def _inspect_session(path: str, root_dev: int, cutoff: float) -> tuple[str | Non
         why = _repo_hold_reason(repo)
         if why:
             return (f"{why}:{os.path.relpath(repo, path)}", 0, [])
+    for bare in bare_repos:
+        why = _repo_hold_reason(bare, is_bare=True)
+        if why:
+            return (f"{why}:{os.path.relpath(bare, path)}", 0, [])
     for repo in repos:
         for fp in _on_a_remote(repo):
+            found.pop(fp, None)
+    if bare_repos:
+        bare_prefixes = tuple(b.rstrip(os.sep) + os.sep for b in bare_repos)
+        for fp in [k for k in found if k.startswith(bare_prefixes)]:
             found.pop(fp, None)
     large = sum(size for size in found.values() if size >= NOTE_MAX_BYTES)
     if large * 2 > total:
         return (f"large-files-nowhere-else:{large // NOTE_MAX_BYTES} MiB", 0, [])
     return (None, total, list(found))
+
+
+def _hibernate_held_session_bulk(
+    session_real: str,
+    root_dev: int,
+    my_uid: int,
+    policy: Policy,
+    store: LeaseStore,
+    service_refs: set[str],
+    live: set[str],
+    live_refreshed_at: float,
+    dry_run: bool,
+    min_bulk_bytes: int = MIN_HELD_BULK_BYTES,
+    deadline: float | None = None,
+) -> tuple[int, list[dict[str, Any]], set[str], float]:
+    """Safely hibernate regenerable `HIBERNATABLE_SESSION_BULK_DIRS` inside an idle HELD session.
+
+    Preserves every non-bulk file, `.git` directory, `.env`/secret, and dirty checkout intact.
+    """
+    reclaimed = 0
+    hibernated: list[dict[str, Any]] = []
+    for cur, dirs, _files in os.walk(session_real, topdown=True, followlinks=False):
+        if deadline is not None and time.monotonic() > deadline:
+            break
+        keep_dirs: list[str] = []
+        for d in dirs:
+            if d == ".git":
+                continue
+            dp = os.path.join(cur, d)
+            if d not in HIBERNATABLE_SESSION_BULK_DIRS:
+                keep_dirs.append(d)
+                continue
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            try:
+                dst = os.lstat(dp)
+            except OSError:
+                continue
+            if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                continue
+            if dst.st_uid != my_uid or dst.st_dev != root_dev or os.path.ismount(dp):
+                continue
+            if policy.classify(dp)[0] == "L0":
+                continue
+            if any(p == dp or p.startswith(dp + os.sep) or dp.startswith(p + os.sep) for p in service_refs):
+                continue
+            # Fail-closed walk of the bulk dir: zero .git, zero nested mounts, zero sensitive files.
+            safe = True
+            sz = 0
+            walk_err = False
+
+            def _on_bulk_err(_err: OSError) -> None:
+                nonlocal walk_err
+                walk_err = True
+
+            for bcur, bdirs, bfiles in os.walk(dp, topdown=True, followlinks=False, onerror=_on_bulk_err):
+                if walk_err or (deadline is not None and time.monotonic() > deadline):
+                    safe = False
+                    break
+                if ".git" in bdirs or ".git" in bfiles:
+                    safe = False
+                    break
+                for bd in bdirs:
+                    bdp = os.path.join(bcur, bd)
+                    try:
+                        bst = os.lstat(bdp)
+                    except OSError:
+                        safe = False
+                        break
+                    if not stat.S_ISLNK(bst.st_mode) and (bst.st_dev != root_dev or os.path.ismount(bdp)):
+                        safe = False
+                        break
+                if not safe:
+                    break
+                for bf in bfiles:
+                    bfp = os.path.join(bcur, bf)
+                    try:
+                        fst = os.lstat(bfp)
+                    except OSError:
+                        safe = False
+                        break
+                    if _is_secret(bfp, fst):
+                        safe = False
+                        break
+                    sz += int(getattr(fst, "st_blocks", 0)) * 512 or fst.st_size
+                if not safe:
+                    break
+            if not safe or walk_err or sz < min_bulk_bytes:
+                continue
+            if not dry_run:
+                if sys.platform != "darwin" or (time.monotonic() - live_refreshed_at) >= LIVE_REFRESH_S:
+                    live = discover_live_proc_paths()
+                    live_refreshed_at = time.monotonic()
+                if any(p == dp or p.startswith(dp + os.sep) for p in live):
+                    continue
+                try:
+                    safe_rmdir_beneath(cur, d, root_dev, dst.st_ino)
+                except (OSError, FsOpError):
+                    continue
+                if store is not None and hasattr(store, "record_receipt"):
+                    store.record_receipt(
+                        tenant="default",
+                        action="HIBERNATE_EPHEMERAL_BULK",
+                        level="L1",
+                        path=dp,
+                        dest_kind="hibernated-session-bulk",
+                        dest_ref=session_real,
+                        proofs=[
+                            {"check": "idle-held-ephemeral-session"},
+                            {"check": "allowlisted-bulk-dir", "name": d},
+                            {"check": "zero-git-secret-mount-live", "bytes": sz},
+                        ],
+                    )
+            reclaimed += sz
+            hibernated.append({"path": dp, "bytes": sz, "kind": d})
+        dirs[:] = keep_dirs
+    return reclaimed, hibernated, live, live_refreshed_at
 
 
 def _keep_notes(session: str, notes: list[str]) -> str | None:
@@ -302,9 +473,11 @@ def prune_ephemeral_sessions(
     store: LeaseStore,
     min_idle_hours: float = 48.0,
     dry_run: bool = True,
+    budget_s: float | None = DEFAULT_EPHEMERAL_BUDGET_S,
 ) -> dict[str, Any]:
     """Reap idle agent-session scratch dirs under declared `ephemeral_roots`."""
     cutoff = time.time() - min_idle_hours * 3600.0
+    deadline = (time.monotonic() + budget_s) if (budget_s is not None and budget_s > 0) else None
     my_uid = os.getuid()
     service_refs = discover_service_referenced_paths()
     live = discover_live_proc_paths()
@@ -312,12 +485,18 @@ def prune_ephemeral_sessions(
     leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
     pruned: list[dict[str, Any]] = []
     held: list[dict[str, str]] = []
+    hibernated_bulk: list[dict[str, Any]] = []
+    hibernated_bulk_bytes = 0
     reclaimed = 0
+    truncated = False
     containers = {os.path.realpath(c) for pattern in policy.rescue_sessions for c in glob.glob(os.path.expanduser(pattern))}
     remotes: dict[str, Any] = {}
     stop = time.monotonic() + RESCUE_BUDGET_S
 
     for session in discover_sessions(policy):
+        if deadline is not None and time.monotonic() > deadline:
+            truncated = True
+            break
         real = os.path.realpath(session)
         level, why = policy.classify(real)
         if level == "L0":
@@ -359,6 +538,24 @@ def prune_ephemeral_sessions(
             else:
                 hold, size, notes, kept = None, pack["bytes"], [], pack["pack"]
         if hold:
+            # Session stays held, but still hibernate regenerable bulk cache dirs inside it when safe.
+            if not hold.startswith(("unreadable-", "nested-mount")):
+                hb_bytes, hb_items, live, live_refreshed_at = _hibernate_held_session_bulk(
+                    real,
+                    st.st_dev,
+                    my_uid,
+                    policy,
+                    store,
+                    service_refs,
+                    live,
+                    live_refreshed_at,
+                    dry_run=dry_run,
+                    deadline=deadline,
+                )
+                if hb_items:
+                    hibernated_bulk_bytes += hb_bytes
+                    reclaimed += hb_bytes
+                    hibernated_bulk.extend(hb_items)
             held.append({"path": session, "reason": hold})
             continue
 
@@ -403,4 +600,8 @@ def prune_ephemeral_sessions(
         "pruned": pruned[:50],
         "held": held[:50],
         "held_count": len(held),
+        "hibernated_bulk_count": len(hibernated_bulk),
+        "hibernated_bulk_bytes": hibernated_bulk_bytes,
+        "hibernated_bulk": hibernated_bulk[:50],
+        "truncated": truncated,
     }

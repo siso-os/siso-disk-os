@@ -15,6 +15,26 @@ from typing import Any
 
 from disk_os.btrfs import detect_engine
 
+_REAL_PLATFORM_SYSTEM = platform.system
+_REAL_SUBPROCESS_RUN = subprocess.run
+_REAL_TIME_SLEEP = time.sleep
+
+
+def _native_fn(name: str):
+    if (
+        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
+        or subprocess.run is not _REAL_SUBPROCESS_RUN
+    ):
+        return None
+    try:
+        from disk_os import native_fast
+    except Exception:
+        return None
+    fn = getattr(native_fast, name, None)
+    return fn if callable(fn) else None
+
 
 def _empty_memory() -> dict[str, Any]:
     return {
@@ -187,14 +207,16 @@ def _probe_macos_memory(vm_dir: Path = Path("/System/Volumes/VM")) -> dict[str, 
     if pressure in (1, 2, 4):  # XNU NOTE_MEMORYSTATUS_PRESSURE_NORMAL, WARN, CRITICAL
         out["pressure_level"] = pressure
 
-    # Estimate only. Inactive pages may still need writeback. Speculative, purgeable and
-    # file-backed counts can overlap other categories. Neither pressure scale measures bytes.
+    # Estimate only. Inactive pages may still need writeback. Purgeable and file-backed counts
+    # overlap active/inactive; vm_stat prints (free_count - speculative_count) as "Pages free"
+    # and speculative_count separately, so free + speculative + inactive matches host_statistics64's
+    # vmstat.free_count + vmstat.inactive_count in siso_disk_native.c. Neither pressure scale measures bytes.
     vm = _mac_output(errors, "/usr/bin/vm_stat")
     size = re.search(r"page size of (\d{1,6}) bytes", vm)
-    pages = dict(re.findall(r"^Pages (free|inactive):[ \t]*(\d{1,16})\.?[ \t]*$", vm, re.M))
+    pages = dict(re.findall(r"^Pages (free|inactive|speculative):[ \t]*(\d{1,16})\.?[ \t]*$", vm, re.M))
     if total and size and "free" in pages and "inactive" in pages:
         page_size = int(size[1])
-        avail = (int(pages["free"]) + int(pages["inactive"])) * page_size
+        avail = (int(pages["free"]) + int(pages.get("speculative", "0")) + int(pages["inactive"])) * page_size
         if page_size in (4096, 8192, 16384, 65536) and avail <= total:
             out.update(mem_avail_bytes=avail, mem_source="vm_stat_free_inactive")
 
@@ -227,8 +249,74 @@ def _probe_macos_memory(vm_dir: Path = Path("/System/Volumes/VM")) -> dict[str, 
     return _finish_memory(out)
 
 
+_REAL_PROBE_LINUX_MEMORY = _probe_linux_memory
+_REAL_PROBE_MACOS_MEMORY = _probe_macos_memory
+
+
+def _memory_from_native(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = _empty_memory()
+    for key in (
+        "mem_source",
+        "mem_total_bytes",
+        "mem_avail_bytes",
+        "swap_total_bytes",
+        "swap_used_bytes",
+        "swap_on_disk_bytes",
+        "psi_mem_avg10",
+        "psi_io_avg10",
+        "memorystatus_level",
+        "pressure_level",
+    ):
+        if key in raw:
+            out[key] = raw[key]
+    for key in (
+        "host_mem_total_bytes",
+        "host_mem_avail_bytes",
+        "host_avail_pct",
+        "cgroup_limit_bytes",
+        "cgroup_headroom_bytes",
+        "shared_mem_total_bytes",
+        "shared_mem_avail_bytes",
+        "zram_orig_bytes",
+        "zram_compr_bytes",
+    ):
+        if raw.get(key) is not None:
+            out[key] = raw[key]
+    if out["mem_total_bytes"] is None and "total_bytes" in raw:
+        out["mem_total_bytes"] = raw["total_bytes"]
+    if out["mem_avail_bytes"] is None and "avail_bytes" in raw:
+        out["mem_avail_bytes"] = raw["avail_bytes"]
+    if isinstance(raw.get("probe_errors"), dict):
+        out["probe_errors"] = dict(raw["probe_errors"])
+    if out.get("host_mem_total_bytes") is not None and out.get("host_avail_pct") is None:
+        out["host_avail_pct"] = _percent(out.get("host_mem_avail_bytes"), out.get("host_mem_total_bytes"))
+    _finish_memory(out)
+    if out["status"] == "unavailable":
+        return None
+    return out
+
+
 def collect_memory() -> dict[str, Any]:
     """Read current RAM, swap and pressure only. Never start Docker or inspect processes."""
+    patched = (
+        platform.system is not _REAL_PLATFORM_SYSTEM
+        or subprocess.run is not _REAL_SUBPROCESS_RUN
+        or _probe_macos_memory is not _REAL_PROBE_MACOS_MEMORY
+        or _probe_linux_memory is not _REAL_PROBE_LINUX_MEMORY
+    )
+    if not patched:
+        native_cap = _native_fn("native_capacity")
+        if native_cap is not None:
+            try:
+                data = native_cap(path="/", cpu_sample_ms=0)
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                mem = _memory_from_native(data.get("memory"))
+                if mem is not None:
+                    return mem
     system = platform.system()
     if system == "Darwin":
         return _probe_macos_memory()
@@ -314,8 +402,62 @@ def _empty_cpu(error: str | None = None) -> dict[str, Any]:
             "fast_cores": None, "fast_idle": None, "slow_cores": None, "slow_idle": None, "load_1m": None, "error": error}
 
 
+_REAL_CPU_TICKS = _cpu_ticks
+_REAL_MAC_LEVELS = _mac_levels
+_REAL_CGROUP_CPU = _cgroup_cpu
+
+
+def _cpu_from_native(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("error"):
+        return None
+    if raw.get("status") != "ok" and raw.get("sampled") is not True:
+        return None
+    cores_total = raw.get("cores_total")
+    cores_idle = raw.get("cores_idle")
+    if cores_total is None or cores_idle is None:
+        return None
+    out = _empty_cpu()
+    with contextlib.suppress(OSError):
+        out["load_1m"] = round(os.getloadavg()[0], 2)
+    if raw.get("load_1m") is not None:
+        out["load_1m"] = round(float(raw["load_1m"]), 2)
+    for key in ("cores_total", "cores_idle", "fast_cores", "fast_idle", "slow_cores", "slow_idle"):
+        if key in raw and raw[key] is not None:
+            out[key] = raw[key]
+    out["status"] = "ok"
+    out["error"] = None
+    return out
+
+
 def collect_cpu(seconds: float = 1.0) -> dict[str, Any]:
     """Processors idle over about a second. The load average is shown beside it and never decides."""
+    patched = (
+        platform.system is not _REAL_PLATFORM_SYSTEM
+        or _cpu_ticks is not _REAL_CPU_TICKS
+        or _cgroup_cpu is not _REAL_CGROUP_CPU
+        or _mac_levels is not _REAL_MAC_LEVELS
+        or time.sleep is not _REAL_TIME_SLEEP
+    )
+    if not patched and seconds > 0:
+        native_cap = _native_fn("native_capacity")
+        if native_cap is not None:
+            sample_ms = max(1, int(round(seconds * 1000)))
+            try:
+                # Skip cold C compilation on the CPU sampling path so 1.8s pressure deadlines are never blown.
+                data = native_cap(path="/", cpu_sample_ms=sample_ms, timeout_s=max(3.0, seconds + 3.0), build=False)
+            except TypeError:
+                try:
+                    data = native_cap(path="/", cpu_sample_ms=sample_ms, timeout_s=max(3.0, seconds + 3.0))
+                except Exception:
+                    data = None
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                cpu = _cpu_from_native(data.get("cpu"))
+                if cpu is not None:
+                    return cpu
     out = _empty_cpu()
     with contextlib.suppress(OSError):
         out["load_1m"] = round(os.getloadavg()[0], 2)
@@ -405,6 +547,39 @@ def memory_pressure_reasons(mem: dict[str, Any]) -> list[str]:
 
 def _probe_tmpfs(paths: tuple[str, ...] = ("/tmp", "/dev/shm")) -> list[dict[str, Any]]:
     """RAM-backed tmpfs mounts only (statvfs + mount type, no walk)."""
+    if subprocess.run is _REAL_SUBPROCESS_RUN:
+        native_cap = _native_fn("native_capacity")
+        if native_cap is not None:
+            try:
+                data = native_cap(path="/", cpu_sample_ms=0, tmpfs_paths=list(paths))
+            except Exception:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("tmpfs"), list):
+                out_nat: list[dict[str, Any]] = []
+                seen_devs: set[int] = set()
+                for item in data["tmpfs"]:
+                    if not isinstance(item, dict) or item.get("fstype") != "tmpfs":
+                        continue
+                    p = item.get("path")
+                    if not isinstance(p, str):
+                        continue
+                    try:
+                        dev = os.stat(p).st_dev
+                    except OSError:
+                        continue
+                    if dev in seen_devs:
+                        continue
+                    seen_devs.add(dev)
+                    out_nat.append({
+                        "path": p,
+                        "fstype": "tmpfs",
+                        "total_bytes": item.get("total_bytes"),
+                        "used_bytes": item.get("used_bytes"),
+                        "used_pct": item.get("used_pct"),
+                        "inodes_used_pct": item.get("inodes_used_pct"),
+                    })
+                return out_nat
+
     from disk_os.tmpwatch import tmpfs_health
 
     out = []

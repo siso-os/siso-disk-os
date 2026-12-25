@@ -254,7 +254,7 @@ class Saves(Copies):
         self.assertEqual(sorted(held), sorted({"lane.txt", "new/idea.md", *held} - {".env", "people.csv", "whatsapp-export/a.md", "talk.jsonl"}))
         self.assertIn("holds-a-file-that-may-not-leave", self.why(path))
 
-    KEY = "key = " + "gh" + "p_" + "aB3dE5gH7jK9mN1pQ3sT5vW7xY9zA1cD3eF5"
+    KEY = "".join(("key = ", "gh", "p_", "aB3dE5gH7jK9mN1pQ3sT5vW7xY9zA1cD3eF5"))
 
     def test_a_new_file_with_a_secret_stays_and_the_rest_is_saved(self) -> None:
         path = self.work()

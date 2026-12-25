@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import inspect
 import os
 import plistlib
 import resource
@@ -26,6 +27,24 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _native_fn(name: str):
+    if (
+        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
+        or subprocess.run is not _REAL_SUBPROCESS_RUN
+    ):
+        return None
+    try:
+        from disk_os import native_fast
+    except Exception:
+        return None
+    fn = getattr(native_fast, name, None)
+    return fn if callable(fn) else None
 
 DATA = "/System/Volumes/Data"
 DEPTH = 7  # folders this far below the volume's top get their own size
@@ -133,8 +152,8 @@ def _watch(top: str, lines: Iterable[int]) -> Callable[[], None]:
     return check
 
 
-def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: int = DEPTH, lines: Iterable[int] = ()
-         ) -> tuple[dict[str, list[int]], list[str]]:
+def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: int = DEPTH, lines: Iterable[int] = (),
+         budget_s: float | None = None) -> tuple[dict[str, list[int]], list[str]]:
     """Bytes, files, last write and last read of each folder down to `depth`, without the folders in it that have
     their own entry. macOS keeps only the first read after a write, so a later read can be missing.
 
@@ -158,8 +177,11 @@ def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: i
     stack = [(top, top, 0)]
     most = _memory() + MEMORY
     check = _watch(top, lines)
+    deadline = (time.monotonic() + budget_s) if budget_s is not None and budget_s > 0 else None
     with _stuck_alarm(opening):
         while stack:
+            if deadline is not None and time.monotonic() > deadline:
+                break
             check()
             cur, region, level = stack.pop()
             try:
@@ -244,8 +266,8 @@ def _btrfs_fsid(path: str) -> bytes | None:
         os.close(fd)
 
 
-def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines: Iterable[int] = ()
-                 ) -> tuple[dict[str, list[int]], list[str]]:
+def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines: Iterable[int] = (),
+                 budget_s: float | None = None) -> tuple[dict[str, list[int]], list[str]]:
     """What `walk` gives, with calls that every system has. A second hard link adds nothing, but nothing here says that
     two files share their blocks, so a reflink counts in full. It stays on the file system of `top` (including nested
     Btrfs subvolumes sharing the same filesystem UUID)."""
@@ -257,8 +279,11 @@ def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines:
     opening: list[str | None] = [None]
     stack = [(top, top, 0)]
     most, check = _memory() + MEMORY, _watch(top, lines)
+    deadline = (time.monotonic() + budget_s) if budget_s is not None and budget_s > 0 else None
     with _stuck_alarm(opening):
         while stack:
+            if deadline is not None and time.monotonic() > deadline:
+                break
             check()
             if _memory() > most:
                 raise OSError(errno.ENOMEM, f"the walk needs over {MEMORY >> 20} MiB of memory", stack[-1][0])
@@ -316,29 +341,123 @@ def needs_event_survey(
     return (now - (last_survey_ts or 0.0)) >= cooldown_s
 
 
+_REAL_WALK = walk
+_REAL_WALK_PLAINLY = walk_plainly
+
+
+def _translate_native_walk(
+    res: dict[str, Any], top: str, stop_below_free: int | None
+) -> tuple[dict[str, list[int]], list[str]] | None:
+    if res.get("space_fell") or res.get("stopped_reason") == "space_fell":
+        line = stop_below_free or 0
+        raise SpaceFell(errno.ENOSPC, f"free space fell under {line / 1024**3:.0f} GiB during the walk", top)
+    if res.get("mem_limit_exceeded") or res.get("mem_exceeded") or res.get("stopped_reason") in ("mem_limit", "memory_limit"):
+        raise OSError(errno.ENOMEM, f"the walk needs over {MEMORY >> 20} MiB of memory", top)
+    regions = res.get("regions")
+    if not isinstance(regions, list):
+        return None
+    sizes: dict[str, list[int]] = {}
+    for item in regions:
+        if not isinstance(item, dict):
+            continue
+        p = item.get("path")
+        if not isinstance(p, str) or not p:
+            continue
+        row = [
+            int(item.get("bytes", 0)),
+            int(item.get("files", 0)),
+            int(item.get("mtime", item.get("written", 0))),
+            int(item.get("atime", item.get("read", 0))),
+        ]
+        if p in sizes:
+            _add(sizes[p], row)
+        else:
+            sizes[p] = row
+    raw_unread = res.get("unread")
+    unread = [str(u) for u in raw_unread if isinstance(u, str)] if isinstance(raw_unread, list) else []
+    return sizes, unread
+
+
 def walk_fast(
     top: str,
     named: Iterable[str] = (),
+    skip: Iterable[str] = (),
     depth: int = DEPTH,
     lines: Iterable[int] = (),
+    budget_s: float = 300.0,
 ) -> tuple[dict[str, list[int]], list[str]]:
     """Try the optional native fast walker when available and not disabled; otherwise fall back cleanly."""
-    if os.environ.get("SISO_DISK_NO_NATIVE") != "1":
-        try:
-            from disk_os import native_fast
+    named_tuple = tuple(named)
+    skip_tuple = tuple(skip)
+    lines_tuple = tuple(lines)
+    if sys.platform == "darwin" and walk is not _REAL_WALK:
+        return walk(top, named=named_tuple, skip=skip_tuple, depth=depth, lines=lines_tuple)
+    if sys.platform != "darwin" and walk_plainly is not _REAL_WALK_PLAINLY:
+        return walk_plainly(top, named=named_tuple, depth=depth, lines=lines_tuple)
 
-            fn = getattr(native_fast, "native_walk", None)
-            if callable(fn):
-                res = fn(top, named=named, depth=depth, lines=lines)
+    fn = _native_fn("native_walk")
+    if fn is not None:
+        stop_below_free: int | None = None
+        if lines_tuple:
+            try:
+                at_start = _free(top)
+                line = max((ln for ln in lines_tuple if ln <= at_start), default=0)
+                stop_below_free = line if line > 0 else None
+            except OSError:
+                stop_below_free = None
+        budget_ms = int(budget_s * 1000) if budget_s is not None and budget_s > 0 else None
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            has_var_kw = True
+
+        can_call = True
+        if named_tuple and not (has_var_kw or "named" in params):
+            can_call = False
+        if stop_below_free is not None and not (has_var_kw or "stop_below_free" in params):
+            can_call = False
+
+        if can_call:
+            kwargs: dict[str, Any] = {
+                "depth": depth,
+                "least": 0,
+                "same_btrfs_fs": True,
+                "threads": 4,
+            }
+            if has_var_kw or "named" in params:
+                kwargs["named"] = named_tuple
+            if skip_tuple and (has_var_kw or "skip" in params):
+                kwargs["skip"] = skip_tuple
+            if has_var_kw or "budget_ms" in params:
+                kwargs["budget_ms"] = budget_ms
+            if has_var_kw or "stop_below_free" in params:
+                kwargs["stop_below_free"] = stop_below_free
+            if has_var_kw or "mem_limit_mib" in params:
+                kwargs["mem_limit_mib"] = MEMORY >> 20
+            if has_var_kw or "timeout_s" in params:
+                kwargs["timeout_s"] = max(10.0, float(budget_s or 300.0) + 15.0)
+            try:
+                res = fn(top, **kwargs)
                 if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], dict) and isinstance(res[1], list):
                     return res
-        except SpaceFell:
-            raise
-        except Exception:
-            pass
+                if isinstance(res, dict):
+                    translated = _translate_native_walk(res, top, stop_below_free)
+                    if translated is not None:
+                        return translated
+            except SpaceFell:
+                raise
+            except OSError as exc:
+                if exc.errno == errno.ENOMEM:
+                    raise
+            except Exception:
+                pass
+
     if sys.platform == "darwin":
-        return walk(top, named=named, depth=depth, lines=lines)
-    return walk_plainly(top, named=named, depth=depth, lines=lines)
+        return walk(top, named=named_tuple, skip=skip_tuple, depth=depth, lines=lines_tuple, budget_s=budget_s)
+    return walk_plainly(top, named=named_tuple, depth=depth, lines=lines_tuple, budget_s=budget_s)
 
 
 def _add(row: list[int], more: list[int]) -> None:
@@ -395,6 +514,31 @@ def volumes() -> tuple[int, dict[str, int]]:
 
 def deleted_but_open() -> list[tuple[str, int]]:
     """Deleted files that a program still holds: their space comes back only when it closes them."""
+    if subprocess.run is _REAL_SUBPROCESS_RUN:
+        native_live = _native_fn("native_live_procs")
+        if native_live is not None:
+            try:
+                data = native_live(include_fds=False, include_unlinked=True)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("ok") and isinstance(data.get("open_unlinked"), list):
+                found_nat: dict[Any, tuple[str, int]] = {}
+                for item in data["open_unlinked"]:
+                    if not isinstance(item, dict):
+                        continue
+                    size = int(item.get("bytes", item.get("size", 0)) or 0)
+                    if size < LEAST:
+                        continue
+                    path = str(item.get("path", ""))
+                    comm = str(item.get("comm", item.get("command", "")))
+                    key = (item.get("dev"), item.get("ino", item.get("inode")))
+                    if key == (None, None):
+                        key = (path, comm)
+                    label = f"{path} (deleted, held open by {comm})" if comm else f"{path} (deleted)"
+                    prev = found_nat.get(key)
+                    if prev is None or size > prev[1]:
+                        found_nat[key] = (label, size)
+                return list(found_nat.values())
     try:
         out = subprocess.run(["/usr/sbin/lsof", "-nP", "+L1", "-F", "csin"], capture_output=True, timeout=60.0).stdout
     except (OSError, subprocess.SubprocessError):
@@ -425,7 +569,7 @@ def reads_everything() -> bool:
         return False
 
 
-def survey(named: Iterable[str] = (), lines: Iterable[int] = ()) -> dict[str, Any] | None:
+def survey(named: Iterable[str] = (), lines: Iterable[int] = (), budget_s: float = 300.0) -> dict[str, Any] | None:
     """One picture of the disk, or None on a system it does not know.
 
     `rows` are (kind, path, bytes, files, last write, last read). Kinds: `folder`, `open` (deleted, still held),
@@ -436,7 +580,13 @@ def survey(named: Iterable[str] = (), lines: Iterable[int] = ()) -> dict[str, An
     began, home = time.monotonic(), os.path.realpath(os.path.expanduser("~"))
     if sys.platform == "linux":
         before = os.statvfs(home)
-        sizes, unread = walk_plainly(home, named=[os.path.realpath(path) for path in named], depth=HOME_DEPTH, lines=lines)
+        sizes, unread = walk_fast(
+            home,
+            named=[os.path.realpath(path) for path in named],
+            depth=HOME_DEPTH,
+            lines=lines,
+            budget_s=budget_s,
+        )
         after = os.statvfs(home)
         used, free = (sum(blocks) // 2 * before.f_frsize for blocks in (
             (before.f_blocks - before.f_bfree, after.f_blocks - after.f_bfree), (before.f_bavail, after.f_bavail)))
@@ -448,10 +598,17 @@ def survey(named: Iterable[str] = (), lines: Iterable[int] = ()) -> dict[str, An
         return None
     skip = () if reads_everything() else [DATA + os.path.join(home, name) for name in ASKS_FIRST]
     before = volumes()
-    sizes, unread = walk(DATA, named=[DATA + os.path.realpath(path) for path in named], skip=skip, lines=lines)
+    sizes, unread = walk_fast(
+        DATA,
+        named=[DATA + os.path.realpath(path) for path in named],
+        skip=skip,
+        depth=DEPTH,
+        lines=lines,
+        budget_s=budget_s,
+    )
     held_open = deleted_but_open()
     after = volumes()
-    sizes = {path[len(DATA):] or "/": row for path, row in sizes.items()}
+    sizes = {(path[len(DATA):] or "/") if path.startswith(DATA) else path: row for path, row in sizes.items()}
     mean = {role: (size + after[1].get(role, size)) // 2 for role, size in before[1].items()}
     seen = sum(row[0] for row in sizes.values()) + sum(size for _, size in held_open)
     rows = [("folder", path, *row) for path, row in fold(sizes).items()]

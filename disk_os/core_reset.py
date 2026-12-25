@@ -84,6 +84,65 @@ def _overlaps(a: str, b: str) -> bool:
     return a_n == b_n or a_n.startswith(b_n + os.sep) or b_n.startswith(a_n + os.sep)
 
 
+class _PathIndex:
+    """O(depth) prefix index with exact bidirectional overlap semantics matching `_overlaps`."""
+
+    __slots__ = ("exact", "ancestors")
+
+    def __init__(self, paths: set[str] | frozenset[str] | tuple[str, ...] | list[str]) -> None:
+        exact: set[str] = set()
+        ancestors: set[str] = set()
+        sep = os.sep
+        for raw in paths:
+            if not raw:
+                continue
+            p = raw.rstrip(sep) or sep
+            if p != sep:
+                exact.add(p)
+            ancestors.add(p)
+            idx = p.rfind(sep)
+            while idx > 0:
+                cur = p[:idx]
+                if cur in ancestors:
+                    break
+                ancestors.add(cur)
+                idx = p.rfind(sep, 0, idx)
+        self.exact = exact
+        self.ancestors = ancestors
+
+    def overlaps(self, path: str) -> bool:
+        if not path or not self.ancestors:
+            return False
+        sep = os.sep
+        p = path.rstrip(sep) or sep
+        if p in self.ancestors:
+            return True
+        if not self.exact:
+            return False
+        idx = p.rfind(sep)
+        while idx > 0:
+            if p[:idx] in self.exact:
+                return True
+            idx = p.rfind(sep, 0, idx)
+        return False
+
+
+@dataclasses.dataclass(frozen=True)
+class _ProtectionContext:
+    sacred_real: tuple[str, ...]
+    self_real: tuple[str, ...]
+    cache_pin_real: tuple[str, ...]
+    live_paths: set[str]
+    live_ok: bool
+    leased_paths: set[str]
+    leased_from_store: bool
+    sacred_index: _PathIndex
+    self_index: _PathIndex
+    cache_pin_index: _PathIndex
+    live_index: _PathIndex
+    leased_index: _PathIndex
+
+
 def _path_has_durable_t3_marker(path: str) -> bool:
     norm = path.replace("\\", "/").rstrip("/")
     for marker in PROTECTED_DURABLE_MARKERS:
@@ -113,33 +172,69 @@ def _policy_cache_pins(policy: Policy) -> tuple[str, ...]:
 
 
 def _collect_live_paths(extra_prefixes: tuple[str, ...] = ()) -> tuple[set[str], bool]:
-    """Fail-closed INV-10 live-process + open-FD + mmap probe."""
+    """Fail-closed INV-10 live-process + open-FD + mmap probe (native first, Python fallback)."""
     try:
-        if os.path.isdir("/proc"):
-            live = scanner.discover_live_proc_paths(strict=True)
-            if extra_prefixes:
-                mapped = tmpwatch._proc_maps_paths(extra_prefixes)
-                if mapped is None:
-                    return (live, False)
-                live = live | mapped
-            return (live, True)
-        if extra_prefixes:
-            return tmpwatch.collect_live_and_mapped_paths(extra_prefixes)
-        live = scanner.discover_live_proc_paths(strict=True)
-        return (live, True)
+        return tmpwatch.collect_live_and_mapped_paths(extra_prefixes)
     except Exception:
         return (set(), False)
 
 
-def _collect_leased_paths(store: Any) -> set[str]:
+def _collect_leased_paths_checked(store: Any) -> tuple[set[str], bool]:
     if store is None:
-        return set()
+        return (set(), True)
     if hasattr(store, "active_paths"):
         try:
-            return {os.path.realpath(p) for p in store.active_paths() if p}
+            return ({os.path.realpath(p) for p in store.active_paths() if p}, True)
         except Exception:
-            pass
-    return set()
+            return (set(), False)
+    return (set(), False)
+
+
+def _collect_leased_paths(store: Any) -> set[str]:
+    return _collect_leased_paths_checked(store)[0]
+
+
+def _extra_live_prefixes(policy: Policy) -> tuple[str, ...]:
+    return tuple(
+        _real(r) + os.sep
+        for r in (
+            *policy.cache_paths,
+            *policy.tmp_roots,
+            *(c["root"] for c in policy.cache_keep_latest if isinstance(c, dict) and c.get("root")),
+        )
+        if r and os.path.isdir(os.path.expanduser(r))
+    )
+
+
+def _build_protection_context(
+    policy: Policy,
+    store: Any,
+    extra_prefixes: tuple[str, ...] = (),
+    *,
+    live_tuple: tuple[set[str], bool] | None = None,
+) -> _ProtectionContext:
+    sacred_real = tuple(_real(sp) for sp in policy.sacred_paths if sp)
+    self_real = _self_protected_paths()
+    cache_pin_real = _policy_cache_pins(policy)
+    if live_tuple is not None:
+        live_paths, live_ok = live_tuple
+    else:
+        live_paths, live_ok = _collect_live_paths(extra_prefixes)
+    leased_paths, leased_from_store = _collect_leased_paths_checked(store)
+    return _ProtectionContext(
+        sacred_real=sacred_real,
+        self_real=self_real,
+        cache_pin_real=cache_pin_real,
+        live_paths=live_paths,
+        live_ok=live_ok,
+        leased_paths=leased_paths,
+        leased_from_store=leased_from_store,
+        sacred_index=_PathIndex(sacred_real),
+        self_index=_PathIndex(self_real),
+        cache_pin_index=_PathIndex(cache_pin_real),
+        live_index=_PathIndex(live_paths),
+        leased_index=_PathIndex(leased_paths),
+    )
 
 
 def _is_cross_tenant(path: str, policy: Policy) -> bool:
@@ -166,6 +261,7 @@ def _protection_reason(
     store: Any = None,
     *,
     allow_live_probe_skip: bool = False,
+    ctx: _ProtectionContext | None = None,
 ) -> str | None:
     """Return a refusal reason if `path` is protected by ANY invariant, else None."""
     if not path:
@@ -176,9 +272,13 @@ def _protection_reason(
     level, why = policy.classify(real)
     if level == "L0":
         return f"sacred-L0:{why}"
-    for sp in policy.sacred_paths:
-        if _overlaps(real, _real(sp)):
+    if ctx is not None:
+        if ctx.sacred_index.overlaps(real):
             return "sacred-path"
+    else:
+        for sp in policy.sacred_paths:
+            if _overlaps(real, _real(sp)):
+                return "sacred-path"
     parts = set(real.split(os.sep))
     for name in DEFAULT_SACRED_BASENAMES:
         if name.startswith(".") and name in parts:
@@ -189,14 +289,19 @@ def _protection_reason(
         return "protected-local-durable-t3"
 
     # Pinned caches never mutated.
-    for pin in cache_pin:
-        if _overlaps(real, pin):
+    if ctx is not None:
+        if ctx.cache_pin_index.overlaps(real):
             return "cache-pin"
-
-    # Disk OS's own state/cache directories never mutated.
-    for own in _self_protected_paths():
-        if _overlaps(real, own):
+        if ctx.self_index.overlaps(real):
             return "self-state-protected"
+    else:
+        for pin in cache_pin:
+            if _overlaps(real, pin):
+                return "cache-pin"
+        # Disk OS's own state/cache directories never mutated.
+        for own in _self_protected_paths():
+            if _overlaps(real, own):
+                return "self-state-protected"
 
     # INV-28: Cross-tenant wall.
     if _is_cross_tenant(real, policy):
@@ -206,18 +311,31 @@ def _protection_reason(
     if not allow_live_probe_skip:
         if not live_ok:
             return "live-probe-unavailable"
-        if any(_overlaps(real, lp) for lp in live_paths):
+        if ctx is not None:
+            if ctx.live_index.overlaps(real):
+                return "live-process-or-open-fd"
+        elif any(_overlaps(real, lp) for lp in live_paths):
             return "live-process-or-open-fd"
 
     # Active lease check.
-    if any(_overlaps(real, lp) for lp in leased_paths):
-        return "active-lease"
-    if store is not None and hasattr(store, "active_owners_for_path"):
-        try:
-            if store.active_owners_for_path(real):
-                return "active-lease"
-        except Exception:
-            return "lease-check-failed"
+    if ctx is not None:
+        if ctx.leased_index.overlaps(real):
+            return "active-lease"
+        if not ctx.leased_from_store and store is not None and hasattr(store, "active_owners_for_path"):
+            try:
+                if store.active_owners_for_path(real):
+                    return "active-lease"
+            except Exception:
+                return "lease-check-failed"
+    else:
+        if any(_overlaps(real, lp) for lp in leased_paths):
+            return "active-lease"
+        if store is not None and hasattr(store, "active_owners_for_path"):
+            try:
+                if store.active_owners_for_path(real):
+                    return "active-lease"
+            except Exception:
+                return "lease-check-failed"
 
     return None
 
@@ -227,8 +345,12 @@ def _filter_safe_policy(
     cache_pin: tuple[str, ...],
     *,
     cache_paths_override: tuple[str, ...] | None = None,
+    ctx: _ProtectionContext | None = None,
 ) -> Policy:
     """Return a copy of `policy` stripped of any L0/sacred/pinned/`.t3` entries from mutable lists."""
+    sacred_idx = ctx.sacred_index if ctx is not None else _PathIndex(tuple(_real(sp) for sp in policy.sacred_paths if sp))
+    pin_idx = ctx.cache_pin_index if ctx is not None else _PathIndex(cache_pin)
+    self_idx = ctx.self_index if ctx is not None else _PathIndex(_self_protected_paths())
 
     def _ok_root(p: str) -> bool:
         rp = _real(p)
@@ -236,11 +358,11 @@ def _filter_safe_policy(
             return False
         if _path_has_durable_t3_marker(rp):
             return False
-        if any(_overlaps(rp, _real(sp)) for sp in policy.sacred_paths):
+        if sacred_idx.overlaps(rp):
             return False
-        if any(_overlaps(rp, pin) for pin in cache_pin):
+        if pin_idx.overlaps(rp):
             return False
-        if any(_overlaps(rp, own) for own in _self_protected_paths()):
+        if self_idx.overlaps(rp):
             return False
         if _is_cross_tenant(rp, policy):
             return False
@@ -334,6 +456,9 @@ def compute_core_diff(
     policy: Policy,
     atlas: dict[str, Any] | None = None,
     store: Any = None,
+    *,
+    _ctx: _ProtectionContext | None = None,
+    _skip_tmp_preview: bool = False,
 ) -> dict[str, Any]:
     """Compute `Current Disk - Role Core Spec = Drift` partitioned into 4 strict safety tiers."""
     if atlas is None:
@@ -350,7 +475,6 @@ def compute_core_diff(
     acc = atlas.get("accounting") or {}
     audit = atlas.get("audit") or {}
     zones = atlas.get("zones") or {}
-    cache_pin = _policy_cache_pins(policy)
 
     target_free_gib = float(
         role_spec.get("target_free_gib")
@@ -361,14 +485,12 @@ def compute_core_diff(
     target_free_bytes = int(round(target_free_gib * GIB))
     deficit_bytes = max(0, target_free_bytes - current_free_bytes)
 
-    extra_prefixes = tuple(
-        _real(r) + os.sep
-        for r in (*policy.cache_paths, *policy.tmp_roots, *(c["root"] for c in policy.cache_keep_latest if isinstance(c, dict) and c.get("root")))
-        if r and os.path.isdir(os.path.expanduser(r))
-    )
-    live_paths, live_ok = _collect_live_paths(extra_prefixes)
-    leased_paths = _collect_leased_paths(store)
-    safe_policy = _filter_safe_policy(policy, cache_pin)
+    ctx = _ctx if _ctx is not None else _build_protection_context(policy, store, _extra_live_prefixes(policy))
+    cache_pin = ctx.cache_pin_real
+    live_paths = ctx.live_paths
+    live_ok = ctx.live_ok
+    leased_paths = ctx.leased_paths
+    safe_policy = _filter_safe_policy(policy, cache_pin, ctx=ctx)
 
     tier_auto_safe: list[dict[str, Any]] = []
     tier_save_then_prune: list[dict[str, Any]] = []
@@ -419,7 +541,7 @@ def compute_core_diff(
     ) -> None:
         rp = _real(path) if (path and not skip_path_protection) else path
         if not skip_path_protection:
-            prot = _protection_reason(rp, policy, cache_pin, live_paths, live_ok, leased_paths, store)
+            prot = _protection_reason(rp, policy, cache_pin, live_paths, live_ok, leased_paths, store, ctx=ctx)
             if prot is not None:
                 _add_protected(rp, size_bytes, zone, provenance, f"blocked-from-auto-safe:{prot}")
                 return
@@ -489,9 +611,16 @@ def compute_core_diff(
         )
 
     # --- 1B. `prune-tmp-expired` (declared `tmp_classes` exceeding age gate) ---
-    if safe_policy.tmp_roots and safe_policy.tmp_classes:
+    if not _skip_tmp_preview and safe_policy.tmp_roots and safe_policy.tmp_classes:
         try:
-            tmp_preview = tmpwatch.sweep_tmp(safe_policy, store, apply=False, preview=True)
+            tmp_preview = tmpwatch.sweep_tmp(
+                safe_policy,
+                store,
+                apply=False,
+                preview=True,
+                budget_s=3.0,
+                live_paths=(live_paths, live_ok),
+            )
             for item in tmp_preview.get("reaped") or []:
                 _add_auto_safe(
                     kind="prune-tmp-expired",
@@ -525,14 +654,14 @@ def compute_core_diff(
             pass
 
     # --- 1D. `trim-old-pnpm-store` (only safe-prune when store root is declared in policy; else report in relocate) ---
-    declared_store_roots = tuple(_real(r) for r in (*policy.package_stores, *policy.cache_paths) if r)
+    declared_store_idx = _PathIndex(tuple(_real(r) for r in (*policy.package_stores, *policy.cache_paths) if r))
     for pstore in audit.get("pnpm_stores") or []:
         versions = pstore.get("versions") or []
         if len(versions) < 2:
             continue
         newest = versions[0].get("version", "")
         store_root = _real(str(pstore.get("root") or ""))
-        is_declared = any(_overlaps(store_root, dr) for dr in declared_store_roots)
+        is_declared = declared_store_idx.overlaps(store_root)
         for old_v in versions[1:]:
             vpath = str(old_v.get("path") or "")
             if not vpath:
@@ -663,7 +792,7 @@ def compute_core_diff(
 
         if repo.get("is_worktree"):
             base = os.path.basename(rpath.rstrip("/"))
-            prot = _protection_reason(rpath, policy, cache_pin, live_paths, live_ok, leased_paths, store)
+            prot = _protection_reason(rpath, policy, cache_pin, live_paths, live_ok, leased_paths, store, ctx=ctx)
             if prot is not None or base in mutator.PRIMARY_PROTECTED_NAMES:
                 _add_protected(rpath, rbytes, zone, prov, prot or "primary-protected-worktree-name")
                 continue
@@ -822,21 +951,24 @@ def compute_core_diff(
         headroom = int(opt.get("sqlite_freelist_bytes", 0)) + int(opt.get("vm_sparse_gap_bytes", 0))
 
         # Protected report items
+        rpath_real = _real(rpath)
+        is_cache_pin = ctx.cache_pin_index.overlaps(rpath_real)
+        is_durable_t3 = _path_has_durable_t3_marker(rpath)
         if (
             zone.startswith("Z0_")
             or reg.get("level") == "L0"
-            or _path_has_durable_t3_marker(rpath)
+            or is_durable_t3
             or wall == "LOCAL-ONLY"
             or prov == "LOCAL-DURABLE"
-            or any(_overlaps(_real(rpath), pin) for pin in cache_pin)
+            or is_cache_pin
         ):
             reason = (
                 "sacred-Z0" if (zone.startswith("Z0_") or reg.get("level") == "L0")
-                else ("protected-local-durable-t3" if _path_has_durable_t3_marker(rpath)
-                      else ("cache-pin" if any(_overlaps(_real(rpath), pin) for pin in cache_pin)
+                else ("protected-local-durable-t3" if is_durable_t3
+                      else ("cache-pin" if is_cache_pin
                             else ("local-only-privacy-wall" if wall == "LOCAL-ONLY" else "local-durable")))
             )
-            _add_protected(rpath, rbytes, zone, prov, reason, headroom_bytes=headroom)
+            _add_protected(rpath_real, rbytes, zone, prov, reason, headroom_bytes=headroom)
             continue
 
         if prov == "SISO-DATA-BACKED":
@@ -988,10 +1120,12 @@ def _safe_delete_child_dir(
     live_ok: bool,
     leased_paths: set[str],
     proofs: list[dict[str, Any]],
+    *,
+    ctx: _ProtectionContext | None = None,
 ) -> tuple[bool, str, int]:
     """Descriptor-pinned fail-closed deletion of one verified directory child (`trim-old-pnpm-store` / dead clone)."""
     real = _real(entry_path)
-    prot = _protection_reason(real, policy, cache_pin, live_paths, live_ok, leased_paths, store)
+    prot = _protection_reason(real, policy, cache_pin, live_paths, live_ok, leased_paths, store, ctx=ctx)
     if prot is not None:
         return (False, f"refused:{prot}", 0)
     parent = os.path.dirname(real)
@@ -1010,7 +1144,7 @@ def _safe_delete_child_dir(
     fresh_live, fresh_ok = _collect_live_paths((parent + os.sep,))
     if not fresh_ok:
         return (False, "refused:live-probe-unavailable", 0)
-    if any(_overlaps(real, lp) for lp in fresh_live):
+    if _PathIndex(fresh_live).overlaps(real):
         return (False, "refused:live-process-or-open-fd", 0)
     if store is not None and hasattr(store, "active_owners_for_path") and store.active_owners_for_path(real):
         return (False, "refused:active-lease", 0)
@@ -1044,6 +1178,7 @@ def reset_to_core(
     tier: str = "safe",
     max_actions: int = 50,
     atlas: dict[str, Any] | None = None,
+    diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reset disk toward its role core spec with strict fail-closed safety invariants.
 
@@ -1055,11 +1190,27 @@ def reset_to_core(
     if max_actions < 0:
         raise ValueError("max_actions must be >= 0")
 
-    diff = compute_core_diff(policy, atlas=atlas, store=store)
+    ctx: _ProtectionContext | None = None
+    skip_tmp_preview = False
+    if diff is None:
+        ctx = _build_protection_context(policy, store, _extra_live_prefixes(policy))
+        pre_safe_policy = _filter_safe_policy(policy, ctx.cache_pin_real, ctx=ctx)
+        # Avoid running sweep_tmp twice when apply=True will execute sweep_tmp(apply=True) directly.
+        skip_tmp_preview = bool(
+            apply and max_actions > 0 and pre_safe_policy.tmp_roots and pre_safe_policy.tmp_classes and ctx.live_ok
+        )
+        diff = compute_core_diff(
+            policy,
+            atlas=atlas,
+            store=store,
+            _ctx=ctx,
+            _skip_tmp_preview=skip_tmp_preview,
+        )
+
     summary = diff["summary"]
     local_only = bool(summary["local_only"])
-    cache_pin = _policy_cache_pins(policy)
-    safe_policy = _filter_safe_policy(policy, cache_pin)
+    cache_pin = ctx.cache_pin_real if ctx is not None else _policy_cache_pins(policy)
+    safe_policy = _filter_safe_policy(policy, cache_pin, ctx=ctx)
 
     measure_mount = "/"
     if policy.scan_roots and os.path.exists(policy.scan_roots[0]):
@@ -1115,14 +1266,12 @@ def reset_to_core(
             "plan": diff,
         }
 
-    # Live-process & lease snapshot before any apply mutation (INV-10).
-    extra_prefixes = tuple(
-        _real(r) + os.sep
-        for r in (*safe_policy.cache_paths, *safe_policy.tmp_roots)
-        if r and os.path.isdir(os.path.expanduser(r))
-    )
-    live_paths, live_ok = _collect_live_paths(extra_prefixes)
-    leased_paths = _collect_leased_paths(store)
+    # Live-process & lease snapshot before any apply mutation (INV-10); reuse ctx when freshly built above.
+    if ctx is None:
+        ctx = _build_protection_context(policy, store, _extra_live_prefixes(safe_policy))
+    live_paths = ctx.live_paths
+    live_ok = ctx.live_ok
+    leased_paths = ctx.leased_paths
     remaining = int(max_actions)
 
     auto_items = diff["tier_auto_safe"]
@@ -1140,13 +1289,13 @@ def reset_to_core(
         else:
             errors.append({"kind": item["kind"], "path": item["path"], "error": msg})
 
-    # 2. `prune-versioned-cache` -> delegates to `disk_os.autopilot.prune_versioned_caches`
+    # 2. `prune-versioned-cache` -> delegates to `disk_os.autopilot.prune_versioned_caches` (bounded 15s)
     if "prune-versioned-cache" in kinds_present and remaining > 0:
         if not live_ok:
             skipped.append({"kind": "prune-versioned-cache", "path": "", "reason": "live-probe-unavailable"})
         else:
             try:
-                res = autopilot.prune_versioned_caches(safe_policy, store, dry_run=False)
+                res = autopilot.prune_versioned_caches(safe_policy, store, dry_run=False, budget_s=15.0)
                 for rem in res.get("removed") or []:
                     remaining = max(0, remaining - 1)
                     executed.append({
@@ -1164,13 +1313,19 @@ def reset_to_core(
             except Exception as exc:
                 errors.append({"kind": "prune-versioned-cache", "path": "", "error": str(exc)[:200]})
 
-    # 3. `prune-tmp-expired` -> delegates to `disk_os.tmpwatch.sweep_tmp`
-    if "prune-tmp-expired" in kinds_present and remaining > 0:
+    # 3. `prune-tmp-expired` -> delegates to `disk_os.tmpwatch.sweep_tmp` (bounded 20s, reusing pre-collected live_paths)
+    if ("prune-tmp-expired" in kinds_present or skip_tmp_preview) and remaining > 0:
         if not live_ok:
             skipped.append({"kind": "prune-tmp-expired", "path": "", "reason": "live-probe-unavailable"})
         else:
             try:
-                res = tmpwatch.sweep_tmp(safe_policy, store, apply=True)
+                res = tmpwatch.sweep_tmp(
+                    safe_policy,
+                    store,
+                    apply=True,
+                    budget_s=20.0,
+                    live_paths=(live_paths, live_ok),
+                )
                 for rem in res.get("reaped") or []:
                     remaining = max(0, remaining - 1)
                     executed.append({
@@ -1229,6 +1384,7 @@ def reset_to_core(
                     live_ok,
                     leased_paths,
                     [{"check": "dead-chrome-code-sign-clone"}],
+                    ctx=ctx,
                 )
                 if ok:
                     remaining -= 1
@@ -1237,14 +1393,14 @@ def reset_to_core(
                     skipped.append({"kind": item["kind"], "path": item["path"], "reason": msg})
 
     # 5. `trim-old-pnpm-store` -> fail-closed deletion of verified superseded version subdirs under declared stores
-    declared_store_roots = tuple(_real(r) for r in (*safe_policy.package_stores, *safe_policy.cache_paths) if r)
+    declared_store_idx = _PathIndex(tuple(_real(r) for r in (*safe_policy.package_stores, *safe_policy.cache_paths) if r))
     for item in [it for it in auto_items if it["kind"] == "trim-old-pnpm-store"]:
         if remaining <= 0:
             skipped.append({"kind": item["kind"], "path": item["path"], "reason": "max-actions-reached"})
             continue
         meta = item.get("meta") or {}
         store_root = _real(str(meta.get("store_root") or os.path.dirname(item["path"])))
-        if not any(_overlaps(store_root, dr) for dr in declared_store_roots):
+        if not declared_store_idx.overlaps(store_root):
             skipped.append({"kind": item["kind"], "path": item["path"], "reason": "refused:undeclared-pnpm-store-root"})
             continue
         newest_ver = str(meta.get("newest") or "")
@@ -1262,6 +1418,7 @@ def reset_to_core(
             live_ok,
             leased_paths,
             [{"check": "superseded-pnpm-store", "newest_version": newest_ver}],
+            ctx=ctx,
         )
         if ok:
             remaining -= 1
@@ -1269,14 +1426,17 @@ def reset_to_core(
         else:
             skipped.append({"kind": item["kind"], "path": item["path"], "reason": msg})
 
-    # 6. `prune-over-budget-cache` -> delegates to `autopilot.prune_l1_caches` (strictly unpinned declared cache_paths)
+    # 6. `prune-over-budget-cache` -> delegates to `autopilot.prune_l1_caches` (strictly unpinned declared cache_paths, bounded 15s)
     if "prune-over-budget-cache" in kinds_present and remaining > 0:
         if not live_ok:
             skipped.append({"kind": "prune-over-budget-cache", "path": "", "reason": "live-probe-unavailable"})
         else:
             try:
                 null_or_store = store if store is not None else _NullLeaseStore()
-                res = autopilot.prune_l1_caches(safe_policy, null_or_store, min_age_hours=24.0, dry_run=False)
+                try:
+                    res = autopilot.prune_l1_caches(safe_policy, null_or_store, min_age_hours=24.0, dry_run=False, budget_s=15.0)
+                except TypeError:
+                    res = autopilot.prune_l1_caches(safe_policy, null_or_store, min_age_hours=24.0, dry_run=False)
                 for rem in res.get("pruned") or []:
                     remaining = max(0, remaining - 1)
                     executed.append({
@@ -1351,7 +1511,7 @@ def reset_to_core(
                 if len(eligible_paths) >= remaining:
                     skipped.append({"kind": it["kind"], "path": it["path"], "reason": "max-actions-reached"})
                     continue
-                prot = _protection_reason(it["path"], policy, cache_pin, live_paths, live_ok, leased_paths, store)
+                prot = _protection_reason(it["path"], policy, cache_pin, live_paths, live_ok, leased_paths, store, ctx=ctx)
                 if prot is not None:
                     skipped.append({"kind": it["kind"], "path": it["path"], "reason": f"refused:{prot}"})
                     continue

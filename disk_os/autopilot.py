@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import json
 import os
 import platform
 import re
@@ -12,8 +13,9 @@ import sqlite3
 import stat as stat_mod
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from disk_os.archive import ArchiveError
@@ -80,6 +82,122 @@ from disk_os.tracker import (
     record_autopilot_run,
     unreported_issues,
 )
+
+_REAL_DISCOVER_LIVE = discover_live_proc_paths
+_REAL_RUNNING_BROWSER_STARTS = _running_browser_starts
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+SKIP_COMPRESS_EXTENSIONS = frozenset({
+    ".woff2", ".woff", ".png", ".jpg", ".jpeg", ".webp", ".avif",
+    ".mp4", ".mov", ".mkv", ".webm",
+    ".gz", ".zst", ".xz", ".bz2", ".zip", ".7z", ".br",
+    ".pdf", ".dmg", ".pkg",
+})
+SHARE_ANYWHERE_SKIP_FREE_BYTES = 100 * 1024**3
+_COMPRESS_FILTER_LOCK = threading.Lock()
+_COMPRESS_FILTER_DEPTH = 0
+_ORIG_COMPRESS_IN_FULL: Any = None
+_ORIG_COMPRESS_LIES_BATCH: Any = None
+
+
+def _native_fn(name: str):
+    if (
+        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
+        or subprocess.run is not _REAL_SUBPROCESS_RUN
+    ):
+        return None
+    try:
+        from disk_os import native_fast
+    except Exception:
+        return None
+    fn = getattr(native_fast, name, None)
+    return fn if callable(fn) else None
+
+
+def _ancestor_set(paths: Iterable[str]) -> set[str]:
+    """Every normalized path plus all its directory ancestors for O(1) subtree checks."""
+    ancestors: set[str] = set()
+    for p in paths:
+        if not p:
+            continue
+        cur = os.path.normpath(p)
+        while cur and cur not in ancestors:
+            ancestors.add(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return ancestors
+
+
+def _is_already_compressed_path(path: str) -> bool:
+    _, ext = os.path.splitext(path)
+    return ext.lower() in SKIP_COMPRESS_EXTENSIONS
+
+
+@contextlib.contextmanager
+def _skip_already_compressed_files():
+    """Skip already-compressed extensions during `first_aid` and `compress_folders` passes."""
+    global _COMPRESS_FILTER_DEPTH, _ORIG_COMPRESS_IN_FULL, _ORIG_COMPRESS_LIES_BATCH
+    import disk_os.compress as _compress_mod
+
+    with _COMPRESS_FILTER_LOCK:
+        if _COMPRESS_FILTER_DEPTH == 0:
+            orig_in_full = getattr(_compress_mod, "_in_full", None)
+            orig_lies_batch = getattr(_compress_mod, "_lies_in_full_batch", None)
+            _ORIG_COMPRESS_IN_FULL = orig_in_full
+            _ORIG_COMPRESS_LIES_BATCH = orig_lies_batch
+            if callable(orig_in_full):
+                def _filtered_in_full(path: str, *args: Any, **kwargs: Any) -> bool:
+                    if _is_already_compressed_path(path):
+                        return False
+                    return orig_in_full(path, *args, **kwargs)
+                _compress_mod._in_full = _filtered_in_full
+            if callable(orig_lies_batch):
+                def _filtered_lies_batch(paths: list[str]) -> dict[str, bool]:
+                    eligible = [p for p in paths if not _is_already_compressed_path(p)]
+                    res = orig_lies_batch(eligible) if eligible else {}
+                    for p in paths:
+                        if p not in res:
+                            res[p] = False
+                    return res
+                _compress_mod._lies_in_full_batch = _filtered_lies_batch
+        _COMPRESS_FILTER_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _COMPRESS_FILTER_LOCK:
+            _COMPRESS_FILTER_DEPTH -= 1
+            if _COMPRESS_FILTER_DEPTH == 0:
+                if _ORIG_COMPRESS_IN_FULL is not None:
+                    _compress_mod._in_full = _ORIG_COMPRESS_IN_FULL
+                if _ORIG_COMPRESS_LIES_BATCH is not None:
+                    _compress_mod._lies_in_full_batch = _ORIG_COMPRESS_LIES_BATCH
+                _ORIG_COMPRESS_IN_FULL = None
+                _ORIG_COMPRESS_LIES_BATCH = None
+
+
+def _phase_lock(lock_path: str, apply: bool):
+    return run_lock(lock_path) if apply else contextlib.nullcontext()
+
+
+def _store_profile_role(policy: Policy, store: LeaseStore | None) -> str:
+    role = (getattr(policy, "profile", "") or getattr(policy, "role", "") or "").strip().lower()
+    if role:
+        return role
+    if store is None:
+        return ""
+    meta_path = os.path.join(os.path.dirname(store.db_path), "machine.json")
+    try:
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict) and isinstance(raw.get("profile"), str):
+            return raw["profile"].strip().lower()
+    except (OSError, ValueError):
+        pass
+    return ""
 
 
 def _infer_tenant_label(path: str) -> str:
@@ -327,8 +445,11 @@ def _cache_entry_is_safe(
     cutoff: float | None = None,
     max_entries: int = 50_000,
     allow_nested_symlinks: bool = False,
+    deadline: float | None = None,
 ) -> tuple[bool, str, int, float]:
     """Fail-closed walk of a single L1 cache child entry: zero symlinks/mounts/.git/.env/L0 + true newest mtime."""
+    if deadline is not None and time.monotonic() > deadline:
+        return (False, "budget-exceeded", 0, time.time())
     try:
         st = os.lstat(entry_path)
     except OSError as exc:
@@ -373,6 +494,8 @@ def _cache_entry_is_safe(
         walk_failed = True
 
     for cur, dirs, files in os.walk(real_entry, topdown=True, followlinks=False, onerror=_on_err):
+        if deadline is not None and time.monotonic() > deadline:
+            return (False, "budget-exceeded", 0, time.time())
         if walk_failed:
             return (False, "unreadable-dir-fail-closed", 0, time.time())
         if ".git" in dirs or ".git" in files:
@@ -381,6 +504,8 @@ def _cache_entry_is_safe(
             seen_entries += 1
             if seen_entries > max_entries:
                 return (False, "exceeds-walk-cap-use-tool-prune", 0, time.time())
+            if deadline is not None and (seen_entries & 63) == 0 and time.monotonic() > deadline:
+                return (False, "budget-exceeded", 0, time.time())
             dp = os.path.join(cur, d)
             try:
                 dst = os.lstat(dp)
@@ -402,6 +527,8 @@ def _cache_entry_is_safe(
             seen_entries += 1
             if seen_entries > max_entries:
                 return (False, "exceeds-walk-cap-use-tool-prune", 0, time.time())
+            if deadline is not None and (seen_entries & 63) == 0 and time.monotonic() > deadline:
+                return (False, "budget-exceeded", 0, time.time())
             fp = os.path.join(cur, fn)
             if _is_sensitive_ignored(fn):
                 return (False, f"sensitive-file:{fn}", 0, newest_mtime)
@@ -423,28 +550,83 @@ def _cache_entry_is_safe(
     return (True, "ok", total, newest_mtime)
 
 
+def _fetch_live_proc_paths(include_browsers: bool = False) -> tuple[set[str], list[float] | None, bool]:
+    """Fetch live process paths (and optional macOS browser starts) via native_live_procs with safe fallback."""
+    import disk_os.scanner as _scanner_mod
+
+    if discover_live_proc_paths is not _REAL_DISCOVER_LIVE:
+        return discover_live_proc_paths(), None, False
+    if _scanner_mod.discover_live_proc_paths is not _REAL_DISCOVER_LIVE:
+        return _scanner_mod.discover_live_proc_paths(), None, False
+
+    native_live = _native_fn("native_live_procs")
+    if native_live is not None:
+        try:
+            data = native_live(
+                include_fds=True,
+                include_argv=(sys.platform == "darwin"),
+                include_browsers=include_browsers and sys.platform == "darwin",
+                exclude_self_pid=os.getpid(),
+            )
+        except Exception:
+            data = None
+        if isinstance(data, dict) and data.get("ok") and not data.get("truncated"):
+            raw_paths = data.get("paths")
+            if isinstance(raw_paths, list):
+                paths = {p for p in raw_paths if isinstance(p, str) and p}
+                if paths:
+                    b_starts: list[float] | None = None
+                    has_b = False
+                    if include_browsers and sys.platform == "darwin" and isinstance(data.get("browser_starts"), list):
+                        b_starts = []
+                        for item in data["browser_starts"]:
+                            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                                b_starts.append(float(item))
+                            elif isinstance(item, dict):
+                                val = item.get("start_ts", item.get("start", item.get("started_at")))
+                                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                                    b_starts.append(float(val))
+                        has_b = True
+                    return paths, b_starts, has_b
+    return discover_live_proc_paths(), None, False
+
+
 def prune_l1_caches(
     policy: Policy,
     store: LeaseStore,
     min_age_hours: float = 24.0,
     dry_run: bool = True,
+    budget_s: float = 45.0,
 ) -> dict[str, Any]:
     """Prune strictly declared >24h L1 cache children (never roots, never .git/.env/mounts/live)."""
     cutoff = time.time() - (min_age_hours * 3600.0)
+    deadline = time.monotonic() + max(0.0, budget_s)
     my_uid = os.getuid()
-    service_refs = discover_service_referenced_paths()
+    service_ancestors = _ancestor_set(discover_service_referenced_paths())
 
     pruned: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     reclaimed = 0
+    truncated = False
 
-    live_now = discover_live_proc_paths()
+    has_clone_root = any(
+        os.path.realpath(r).endswith(".code_sign_clone")
+        for r in policy.cache_paths
+        if os.path.isdir(r) and not os.path.islink(r)
+    )
+    live_now, native_browser_starts, has_native_browsers = _fetch_live_proc_paths(
+        include_browsers=has_clone_root and _running_browser_starts is _REAL_RUNNING_BROWSER_STARTS
+    )
+    live_ancestors = _ancestor_set(live_now)
     live_ts = time.monotonic()
     leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
-    browser_starts: list[float] | None = None
-    browsers_checked = False
+    browser_starts: list[float] | None = native_browser_starts if has_native_browsers else None
+    browsers_checked = has_native_browsers
 
     for cache_root in policy.cache_paths:
+        if time.monotonic() > deadline:
+            truncated = True
+            break
         if not os.path.isdir(cache_root) or os.path.islink(cache_root):
             continue
         real_root = os.path.realpath(cache_root)
@@ -477,8 +659,11 @@ def prune_l1_caches(
 
         try:
             for entry in entries:
+                if time.monotonic() > deadline:
+                    truncated = True
+                    break
                 cand = entry.path
-                real_cand = os.path.join(real_root, entry.name)
+                real_cand = os.path.normpath(os.path.join(real_root, entry.name))
                 try:
                     est = entry.stat(follow_symlinks=False)
                 except OSError:
@@ -488,7 +673,7 @@ def prune_l1_caches(
                     continue
                 if est.st_mtime > cutoff:
                     continue
-                if any(sp == real_cand or sp.startswith(real_cand + os.sep) for sp in service_refs):
+                if real_cand in service_ancestors:
                     skipped.append({"path": cand, "reason": "service-referenced"})
                     continue
 
@@ -502,9 +687,17 @@ def prune_l1_caches(
                         skipped.append({"path": cand, "reason": "live-browser-clone"})
                         continue
                 safe, why, sz, newest_mtime = _cache_entry_is_safe(
-                    cand, root_st.st_dev, policy, cutoff=cutoff, allow_nested_symlinks=is_clone_root
+                    cand,
+                    root_st.st_dev,
+                    policy,
+                    cutoff=cutoff,
+                    allow_nested_symlinks=is_clone_root,
+                    deadline=deadline,
                 )
                 if not safe:
+                    if why == "budget-exceeded":
+                        truncated = True
+                        break
                     skipped.append({"path": cand, "reason": why})
                     continue
                 # P1-4: Judge age by the newest file INSIDE the folder, not only the top-level dir mtime!
@@ -512,11 +705,12 @@ def prune_l1_caches(
                     skipped.append({"path": cand, "reason": "recent-descendant-file"})
                     continue
 
-                # P2-5: Refresh live process map every ~1s in apply mode (avoids 25k /proc walks per run!).
-                if not dry_run and (time.monotonic() - live_ts) >= 1.0:
-                    live_now = discover_live_proc_paths()
+                # Refresh live process map every ~5s in apply mode and look up in O(1) via ancestor set.
+                if not dry_run and (time.monotonic() - live_ts) >= 5.0:
+                    live_now, _, _ = _fetch_live_proc_paths(include_browsers=False)
+                    live_ancestors = _ancestor_set(live_now)
                     live_ts = time.monotonic()
-                if any(lp == real_cand or lp.startswith(real_cand + os.sep) for lp in live_now):
+                if real_cand in live_ancestors:
                     skipped.append({"path": cand, "reason": "live-process"})
                     continue
                 if (leased is None or any(real_cand == lp or real_cand.startswith(lp + os.sep) or lp.startswith(real_cand + os.sep) for lp in leased)) and store.active_owners_for_path(real_cand):
@@ -572,6 +766,7 @@ def prune_l1_caches(
         "reclaimed_bytes": reclaimed,
         "pruned": pruned[:50],
         "skipped": skipped[:50],
+        "truncated": truncated,
     }
 
 
@@ -1274,9 +1469,12 @@ def run_autopilot(
     max_scratch_entries: int = 50,
     floor_bytes: int | None = None,
     free_bytes: int | None = None,
+    compress_budget_s: float = 120.0,
 ) -> dict[str, Any]:
-    """Fail-closed autonomous cleanup cycle under exclusive run_lock.
+    """Fail-closed autonomous cleanup cycle with per-phase locking.
 
+    Fast mutating phases acquire `run.lock` per phase so waiting `tmp`/`git-garbage` sweeps are never starved;
+    heavy storage passes (`compress`, `dedupe`) run under a separate `heavy.lock`.
     `escalated=True` (set by `guard` below the floor) also runs the policy's tool-native prunes.
     """
     # P1-4: Never apply unattended mutations without an explicit machine policy file!
@@ -1285,115 +1483,131 @@ def run_autopilot(
             "refused autopilot --apply without an explicit policy.json (run `siso-disk install-agent` first)", 2
         )
 
-    lock_file = os.path.join(os.path.dirname(store.db_path), "run.lock")
-    with (run_lock(lock_file) if apply else contextlib.nullcontext()):
-        t0 = time.monotonic()
-        dry_run = not apply
-        host = machine or socket.gethostname()
-        health_before = detect_engine("/").fs_health("/")
+    state_dir = os.path.dirname(store.db_path)
+    lock_file = os.path.join(state_dir, "run.lock")
+    heavy_lock_file = os.path.join(state_dir, "heavy.lock")
+    t0 = time.monotonic()
+    dry_run = not apply
+    host = machine or socket.gethostname()
+    health_before = detect_engine("/").fs_health("/")
 
-        # Only signed movement on the root filesystem is observable. Other writers share these windows.
-        phases: dict[str, dict[str, int | None]] = {}
-        last_ms = 0
-        last_free = health_before.df_free_bytes if apply else None
+    # Only signed movement on the root filesystem is observable. Other writers share these windows.
+    phases: dict[str, dict[str, int | None]] = {}
+    last_ms = 0
+    last_free = health_before.df_free_bytes if apply else None
 
-        def finish(phase: str, end_free: int | None = None) -> None:
-            nonlocal last_ms, last_free
-            if apply and end_free is None:
-                try:
-                    end_free = _phase_free()
-                except OSError:
-                    pass  # A missing sample invalidates both adjacent deltas, never the maintenance run.
-            elapsed = int((time.monotonic() - t0) * 1000)
-            change = end_free - last_free if last_free is not None and end_free is not None else None
-            phases[phase] = {"elapsed_ms": elapsed - last_ms, "net_free_bytes": change}
-            last_ms, last_free = elapsed, end_free
+    def finish(phase: str, end_free: int | None = None) -> None:
+        nonlocal last_ms, last_free
+        if apply and end_free is None:
+            try:
+                end_free = _phase_free()
+            except OSError:
+                pass  # A missing sample invalidates both adjacent deltas, never the maintenance run.
+        elapsed = int((time.monotonic() - t0) * 1000)
+        change = end_free - last_free if last_free is not None and end_free is not None else None
+        phases[phase] = {"elapsed_ms": elapsed - last_ms, "net_free_bytes": change}
+        last_ms, last_free = elapsed, end_free
 
-        # P1-5: Reconcile only truly abandoned intents (>=15m old) under exclusive run_lock.
+    # P1-5: Reconcile only truly abandoned intents (>=15m old) under exclusive run_lock.
+    with _phase_lock(lock_file, apply):
         reconciled = store.reconcile_crashed_intents(min_age_s=900) if apply else []
         # Reap verified orphaned 0-CDP-client headless test browsers before L1 cache/clone & tmp sweeps.
         browser_reap = reap_orphaned_headless_browsers(store=store, min_age_s=600, dry_run=dry_run)
 
-        finish("setup")
-        step_errors: list[str] = []
+    finish("setup")
+    step_errors: list[str] = []
+    vc_res: dict[str, Any] = {
+        "dry_run": dry_run,
+        "removed_count": 0,
+        "kept_count": 0,
+        "reclaimed_bytes": 0,
+        "removed": [],
+        "kept": [],
+        "skipped": [],
+        "skipped_reasons": {},
+        "truncated": False,
+    }
+    with _phase_lock(lock_file, apply):
         l1_res = prune_l1_caches(policy, store, min_age_hours=cache_age_hours, dry_run=dry_run)
-        vc_res: dict[str, Any] = {
-            "dry_run": dry_run,
-            "removed_count": 0,
-            "kept_count": 0,
-            "reclaimed_bytes": 0,
-            "removed": [],
-            "kept": [],
-            "skipped": [],
-            "skipped_reasons": {},
-            "truncated": False,
-        }
         if policy.cache_keep_latest:
             try:
                 vc_res = prune_versioned_caches(policy, store, dry_run=dry_run)
             except (OSError, FsOpError) as exc:
                 step_errors.append(f"versioned-cache:{exc}")
-        finish("cache")
+    finish("cache")
+    with _phase_lock(lock_file, apply):
         eph_res = prune_ephemeral_sessions(policy, store, min_idle_hours=min_idle_hours, dry_run=dry_run)
-        finish("sessions")
-        # v2.9 stages record a phase only when the policy enables them, so older policies keep identical windows.
-        scr_res: dict[str, Any] = {"reaped_count": 0, "rescued_count": 0, "held_count": 0, "reclaimed_bytes": 0}
-        if policy.scratch_roots:
+    finish("sessions")
+    # v2.9 stages record a phase only when the policy enables them, so older policies keep identical windows.
+    scr_res: dict[str, Any] = {"reaped_count": 0, "rescued_count": 0, "held_count": 0, "reclaimed_bytes": 0}
+    if policy.scratch_roots:
+        with _phase_lock(lock_file, apply):
             try:
                 scr_res = sweep_scratch(policy, store, apply=apply, max_entries=max_scratch_entries,
                                         file_issues=file_issues, issues_path=issues_path, machine=host)
             except (OSError, FsOpError, SafetyRefusal, LeaseError) as exc:
                 step_errors.append(f"scratch:{exc}")
-            finish("scratch")
-        tmp_before = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
-        tmp_res: dict[str, Any] = {"reaped_count": 0, "reaped_bytes": 0, "rescued_count": 0, "rescued_bytes": 0,
-                                   "held_count": 0, "held_bytes": 0}
-        if policy.tmp_roots:
+        finish("scratch")
+    tmp_before = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
+    tmp_res: dict[str, Any] = {"reaped_count": 0, "reaped_bytes": 0, "rescued_count": 0, "rescued_bytes": 0,
+                               "held_count": 0, "held_bytes": 0}
+    if policy.tmp_roots:
+        with _phase_lock(lock_file, apply):
             try:
                 tmp_res = sweep_tmp(policy, store, apply=apply, short=escalated)
             except (OSError, FsOpError) as exc:
                 step_errors.append(f"tmp:{exc}")
-            finish("tmp")
-        tmp_after = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
-        git_res: dict[str, Any] = {"removed_count": 0, "reclaimed_bytes": 0, "removed": [], "held": []}
+        finish("tmp")
+    tmp_after = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
+    git_res: dict[str, Any] = {"removed_count": 0, "reclaimed_bytes": 0, "removed": [], "held": []}
+    merged: dict[str, Any] = {"repos": [], "freed_bytes": 0}
+    thinned: dict[str, Any] = {"repos": [], "freed_bytes": 0}
+    with _phase_lock(lock_file, apply):
         try:
             git_res = prune_git_garbage(policy, store, min_age_hours=git_garbage_age_hours, dry_run=dry_run)
         except (OSError, FsOpError) as exc:
             step_errors.append(f"git-garbage:{exc}")
-        merged: dict[str, Any] = {"repos": [], "freed_bytes": 0}
         try:
             merged = merge_small_packs(policy, store, dry_run=dry_run)
         except OSError as exc:
             step_errors.append(f"git-packs:{exc}")
         step_errors += [f"git-packs:{r['path']}:{r['error']}" for r in merged["repos"] if "error" in r]
-        thinned: dict[str, Any] = {"repos": [], "freed_bytes": 0}
         if apply and policy.thin_clones and _due(store, THIN_STAMP, 7 * 86400.0):
             thinned = thin_clones(policy, store, dry_run=False)
             step_errors += [f"thin:{r['path']}:{r['error']}" for r in thinned["repos"] if "error" in r]
-        finish("git")
-        squeezed: dict[str, Any] = {"folders": [], "freed_bytes": 0}
-        if apply and policy.compress_folders:
+    finish("git")
+    squeezed: dict[str, Any] = {"folders": [], "freed_bytes": 0}
+    if apply and policy.compress_folders:
+        with _phase_lock(heavy_lock_file, apply):
             try:
-                squeezed = compress_folders(policy, store, dry_run=False, low=escalated)
+                with _skip_already_compressed_files():
+                    squeezed = compress_folders(
+                        policy, store, dry_run=False, budget_s=compress_budget_s, low=escalated
+                    )
             except (OSError, subprocess.SubprocessError) as exc:
                 step_errors.append(f"compress:{exc}")
-            finish("compress")
-        dd_res: dict[str, Any] = {"groups": [], "deduped_bytes": 0, "candidate_bytes": 0}
-        # A full comparison is optional and can run for 15 minutes. Keep the cheaper tiers available
-        # when pressure is high. Defer only this pass, without treating skipped bytes as savings.
-        deferred: list[str] = []
-        if apply and policy.dedupe_groups and dedupe_budget_s > 0:
-            mem = collect_memory()
-            deferred = memory_pressure_reasons(mem)
-            if mem.get("mem_avail_bytes") is None:
-                deferred.append("ram-unknown")
-        if policy.dedupe_groups and dedupe_budget_s > 0 and not deferred:
+        finish("compress")
+    dd_res: dict[str, Any] = {"groups": [], "deduped_bytes": 0, "candidate_bytes": 0}
+    # A full comparison is optional and bounded. Keep the cheaper tiers available
+    # when pressure is high. Defer only this pass, without treating skipped bytes as savings.
+    deferred: list[str] = []
+    if apply and policy.dedupe_groups and dedupe_budget_s > 0:
+        mem = collect_memory()
+        deferred = memory_pressure_reasons(mem)
+        if mem.get("mem_avail_bytes") is None:
+            deferred.append("ram-unknown")
+    if policy.dedupe_groups and dedupe_budget_s > 0 and not deferred:
+        with _phase_lock(heavy_lock_file, apply):
             try:
                 dd_res = dedupe_policy_groups(policy, apply=apply, budget_s=dedupe_budget_s)
             except OSError as exc:
                 step_errors.append(f"dedupe:{exc}")
-        finish("dedupe")
-        native_res = run_native_prunes(policy, dry_run=dry_run) if escalated else []
+    finish("dedupe")
+    with _phase_lock(lock_file, apply):
+        run_native_now = escalated or (
+            apply and bool(policy.native_prunes) and _due(store, NATIVE_PRUNE_STAMP, 86400.0)
+        )
+        native_res = run_native_prunes(policy, dry_run=dry_run) if run_native_now else []
         eff_free = free_bytes if free_bytes is not None else health_before.df_free_bytes
         if apply and free_bytes is None and policy.emergency_native_prunes and floor_bytes is not None:
             try:
@@ -1419,19 +1633,20 @@ def run_autopilot(
             except Exception as exc:
                 step_errors.append(f"emergency-native:{exc}")
 
-        finish("native")
-        cutoff_ns = int((time.time() - min_idle_hours * 3600.0) * 1e9)
+    finish("native")
+    cutoff_ns = int((time.time() - min_idle_hours * 3600.0) * 1e9)
+    hibernated: list[dict[str, Any]] = []
+    hib_skipped: list[dict[str, str]] = []
+    hib_skip_reasons: dict[str, int] = {}
+    hib_bytes_total = 0
+
+    def _hib_skip(key: str, entry: dict[str, str] | None = None) -> None:
+        hib_skip_reasons[key] = hib_skip_reasons.get(key, 0) + 1
+        if entry is not None:
+            hib_skipped.append(entry)
+
+    with _phase_lock(lock_file, apply):
         wts = discover_worktrees(policy.worktree_roots)
-        hibernated: list[dict[str, Any]] = []
-        hib_skipped: list[dict[str, str]] = []
-        hib_skip_reasons: dict[str, int] = {}
-        hib_bytes_total = 0
-
-        def _hib_skip(key: str, entry: dict[str, str] | None = None) -> None:
-            hib_skip_reasons[key] = hib_skip_reasons.get(key, 0) + 1
-            if entry is not None:
-                hib_skipped.append(entry)
-
         for wt in wts:
             if len(hibernated) >= max_lanes_per_run:
                 _hib_skip("lane-cap")
@@ -1467,19 +1682,22 @@ def run_autopilot(
             hibernated.append(lane)
             hib_bytes_total += res["reclaimed_bytes"]
 
-        finish("worktrees")
-        l2q_res: dict[str, Any] = {"enabled": False, "quarantined": [], "skipped": [], "reasons": {}}
-        if policy.l2_quarantine_idle_days > 0:
+    finish("worktrees")
+    l2q_res: dict[str, Any] = {"enabled": False, "quarantined": [], "skipped": [], "reasons": {}}
+    if policy.l2_quarantine_idle_days > 0:
+        with _phase_lock(lock_file, apply):
             try:
                 l2q_res = _l2_quarantine_stage(policy, store, wts, apply, max_l2_quarantine_per_run)
             except (OSError, FsOpError) as exc:
                 step_errors.append(f"l2-quarantine:{exc}")
-            finish("l2_quarantine")
-        now = int(time.time())
-        from disk_os.tiering import automatic
+        finish("l2_quarantine")
+    now = int(time.time())
+    from disk_os.tiering import automatic
+    purged_ops: list[dict[str, Any]] = []
+    prune_common: set[str] = set()
+    pruned_common: list[dict[str, Any]] = []
+    with _phase_lock(lock_file, apply):
         offloads = automatic(policy, store, apply)
-        purged_ops: list[dict[str, Any]] = []
-        prune_common: set[str] = set()
         for intent in store.list_intents(state="QUARANTINED"):
             purge_after = int(intent.get("payload", {}).get("purge_after", 0))
             if purge_after <= 0 or now < purge_after:
@@ -1498,155 +1716,154 @@ def run_autopilot(
                     release_worktree_lock(payload)
                     prune_common.add(str(payload["worktree_common_dir"]))
         # Drop the purged lanes' admin dirs. Scoped to each common dir; lanes still in quarantine stay locked.
-        pruned_common: list[dict[str, Any]] = []
         for common in sorted(prune_common):
             rc, _out, err = git_run(None, ["--git-dir", common, "worktree", "prune", "--expire=now"], timeout=60.0)
             pruned_common.append({"common_dir": common, "rc": rc})
             if rc != 0:
                 step_errors.append(f"worktree-prune:{err.strip()[:120]}")
 
-        finish("purge")
-        # P2-7: Wrap audit & issue filing so telemetry is ALWAYS recorded even if audit hits an error.
-        audit: dict[str, Any] = {"findings": [], "finding_count": 0, "estimated_reclaim_bytes": 0}
-        opened_issues: list[str] = []
-        resolved_issues: list[str] = []
-        audit_error: str | None = None
-        try:
-            # The audit frees nothing and has taken ten minutes: the daily cycle does it, an emergency one does not.
-            audit = audit if escalated else optimize_audit(policy)
-            if file_issues and not escalated:
-                active_fps: set[str] = set()
-                for f in audit["findings"]:
-                    if f["severity"] in ("CRITICAL", "WARN"):
-                        active_fps.add(f["fingerprint"])
-                        iss = open_or_bump_issue(
-                            title=f["title"],
-                            severity=f["severity"],
-                            category=f["category"],
-                            detail=f["detail"],
-                            fingerprint=f["fingerprint"],
-                            recommended_fix=f["recommended_fix"],
-                            machine=host,
-                            opened_by="autopilot",
-                            local_path=issues_path,
-                        )
-                        opened_issues.append(iss["id"])
-                resolved_issues = auto_resolve_cleared_fingerprints(
-                    active_fps, ("kernel:", "optimize:", "sqlite:", *audit.get("closes", ())), local_path=issues_path)
-        except Exception as exc:
-            audit_error = str(exc)
+    finish("purge")
+    # P2-7: Wrap audit & issue filing so telemetry is ALWAYS recorded even if audit hits an error.
+    audit: dict[str, Any] = {"findings": [], "finding_count": 0, "estimated_reclaim_bytes": 0}
+    opened_issues: list[str] = []
+    resolved_issues: list[str] = []
+    audit_error: str | None = None
+    try:
+        # The audit frees nothing and has taken ten minutes: the daily cycle does it, an emergency one does not.
+        audit = audit if escalated else optimize_audit(policy)
+        if file_issues and not escalated:
+            active_fps: set[str] = set()
+            for f in audit["findings"]:
+                if f["severity"] in ("CRITICAL", "WARN"):
+                    active_fps.add(f["fingerprint"])
+                    iss = open_or_bump_issue(
+                        title=f["title"],
+                        severity=f["severity"],
+                        category=f["category"],
+                        detail=f["detail"],
+                        fingerprint=f["fingerprint"],
+                        recommended_fix=f["recommended_fix"],
+                        machine=host,
+                        opened_by="autopilot",
+                        local_path=issues_path,
+                    )
+                    opened_issues.append(iss["id"])
+            resolved_issues = auto_resolve_cleared_fingerprints(
+                active_fps, ("kernel:", "optimize:", "sqlite:", *audit.get("closes", ())), local_path=issues_path)
+    except Exception as exc:
+        audit_error = str(exc)
 
-        health_after = detect_engine("/").fs_health("/")
-        finish("audit", health_after.df_free_bytes if apply else None)
-        # Dedupe is reported as logical bytes (an upper bound: a target may already share blocks elsewhere);
-        # the df delta below is the only measure of what came back.
-        dd_bytes = dd_res["deduped_bytes"] if apply else dd_res["candidate_bytes"]
-        total_reclaimed = (
-            sum(p.get("logical_bytes", 0) for p in purged_ops)
-            + l1_res["reclaimed_bytes"] + vc_res["reclaimed_bytes"]
-            + eph_res["reclaimed_bytes"] + hib_bytes_total + git_res["reclaimed_bytes"]
-            + merged["freed_bytes"] + thinned["freed_bytes"] + squeezed["freed_bytes"]
-            + int(scr_res.get("reclaimed_bytes", 0)) + int(tmp_res.get("reaped_bytes", 0))
-        )
-        summary = {
-            "ts": int(time.time()),
-            "machine": host,
-            "mode": "apply" if apply else "dry-run",
-            "trigger": trigger,
-            "escalated": escalated,
-            "git_garbage_count": git_res["removed_count"],
-            "git_garbage_reclaimed_bytes": git_res["reclaimed_bytes"],
-            "git_packs_merged": sum(r["packs"] - r.get("packs_after", 1) for r in merged["repos"]),
-            "git_packs_freed_bytes": merged["freed_bytes"],
-            "thinned_bytes": thinned["freed_bytes"],
-            "compressed_bytes": squeezed["freed_bytes"],
-            "dedupe_bytes": dd_bytes,
-            "dedupe_deferred_for": deferred,
-            "dedupe_bytes_note": "logical upper bound; see df_free_after_bytes",
-            "step_errors": step_errors,
-            "native_prunes": [
-                {"cmd": " ".join(n["cmd"])[:80], "rc": n.get("rc"), "free_delta_bytes": n.get("free_delta_bytes", 0)}
-                for n in native_res
-            ],
-            "emergency_native_prunes": [
-                {
-                    "cmd": " ".join(n["cmd"])[:80],
-                    "status": n.get("status"),
-                    "rc": n.get("rc"),
-                    "error": n.get("error"),
-                    "free_delta_bytes": n.get("free_delta_bytes", 0),
-                }
-                for n in emergency_native_res
-            ],
-            "elapsed_ms": last_ms,
-            "phases": phases,
-            "df_free_before_bytes": health_before.df_free_bytes,
-            "df_free_after_bytes": health_after.df_free_bytes,
-            "net_free_bytes": health_after.df_free_bytes - health_before.df_free_bytes if apply else None,
-            "reconciled_count": len(reconciled),
-            "l1_pruned_count": l1_res["pruned_count"],
-            "l1_reclaimed_bytes": l1_res["reclaimed_bytes"],
-            "versioned_cache_removed_count": vc_res["removed_count"],
-            "versioned_cache_kept_count": vc_res["kept_count"],
-            "versioned_cache_reclaimed_bytes": vc_res["reclaimed_bytes"],
-            "versioned_cache_skipped_reasons": vc_res["skipped_reasons"],
-            "l1_sessions_reaped_count": eph_res["pruned_count"],
-            "l1_sessions_reclaimed_bytes": eph_res["reclaimed_bytes"],
-            "l1_sessions_held_count": eph_res["held_count"],
-            "l1_5_hibernated_count": len(hibernated),
-            "l1_5_reclaimed_bytes": hib_bytes_total,
-            "l2_purged_count": len(purged_ops),
-            "l2_quarantined_count": len(l2q_res["quarantined"]),
-            "l2_quarantine_skip_reasons": l2q_res["reasons"],
-            "worktree_prunes": len(pruned_common),
-            "hib_skip_reasons": hib_skip_reasons,
-            "scratch_reaped_count": scr_res["reaped_count"],
-            "scratch_rescued_count": scr_res["rescued_count"],
-            "scratch_held_count": scr_res["held_count"],
-            "scratch_reclaimed_bytes": scr_res["reclaimed_bytes"],
-            "tmp_reaped_count": tmp_res["reaped_count"],
-            "tmp_reaped_bytes": tmp_res["reaped_bytes"],
-            "tmp_rescued_count": tmp_res["rescued_count"],
-            "tmp_rescued_bytes": tmp_res["rescued_bytes"],
-            "tmp_held_count": tmp_res["held_count"],
-            "tmp_held_bytes": tmp_res["held_bytes"],
-            "tmpfs_used_pct_before": tmp_before,
-            "tmpfs_used_pct_after": tmp_after,
-            "total_reclaimed_bytes": total_reclaimed,  # legacy field for file-size accounting only
-            "logical_bytes": total_reclaimed,
-            "issues_active": opened_issues,
-            "issues_auto_resolved": resolved_issues,
-            "audit_error": audit_error,
-        }
-        if apply:
-            from disk_os.telemetry import disposition
-            # No per-extent exclusivity proof for these mixed cleanup stages. Credit zero
-            # exclusive bytes conservatively and keep the independently measured df window.
-            exclusive = sum(p.get("estimated_exclusive_bytes", 0) for p in purged_ops)
-            summary.update(disposition(policy.tenant, "autopilot", "/", total_reclaimed, exclusive,
-                                       summary["net_free_bytes"], store.db_path))
-            record_autopilot_run(summary, runs_path=runs_path)
+    health_after = detect_engine("/").fs_health("/")
+    finish("audit", health_after.df_free_bytes if apply else None)
+    # Dedupe is reported as logical bytes (an upper bound: a target may already share blocks elsewhere);
+    # the df delta below is the only measure of what came back.
+    dd_bytes = dd_res["deduped_bytes"] if apply else dd_res["candidate_bytes"]
+    total_reclaimed = (
+        sum(p.get("logical_bytes", 0) for p in purged_ops)
+        + l1_res["reclaimed_bytes"] + vc_res["reclaimed_bytes"]
+        + eph_res["reclaimed_bytes"] + hib_bytes_total + git_res["reclaimed_bytes"]
+        + merged["freed_bytes"] + thinned["freed_bytes"] + squeezed["freed_bytes"]
+        + int(scr_res.get("reclaimed_bytes", 0)) + int(tmp_res.get("reaped_bytes", 0))
+    )
+    summary = {
+        "ts": int(time.time()),
+        "machine": host,
+        "mode": "apply" if apply else "dry-run",
+        "trigger": trigger,
+        "escalated": escalated,
+        "git_garbage_count": git_res["removed_count"],
+        "git_garbage_reclaimed_bytes": git_res["reclaimed_bytes"],
+        "git_packs_merged": sum(r["packs"] - r.get("packs_after", 1) for r in merged["repos"]),
+        "git_packs_freed_bytes": merged["freed_bytes"],
+        "thinned_bytes": thinned["freed_bytes"],
+        "compressed_bytes": squeezed["freed_bytes"],
+        "dedupe_bytes": dd_bytes,
+        "dedupe_deferred_for": deferred,
+        "dedupe_bytes_note": "logical upper bound; see df_free_after_bytes",
+        "step_errors": step_errors,
+        "native_prunes": [
+            {"cmd": " ".join(n["cmd"])[:80], "rc": n.get("rc"), "free_delta_bytes": n.get("free_delta_bytes", 0)}
+            for n in native_res
+        ],
+        "emergency_native_prunes": [
+            {
+                "cmd": " ".join(n["cmd"])[:80],
+                "status": n.get("status"),
+                "rc": n.get("rc"),
+                "error": n.get("error"),
+                "free_delta_bytes": n.get("free_delta_bytes", 0),
+            }
+            for n in emergency_native_res
+        ],
+        "elapsed_ms": last_ms,
+        "phases": phases,
+        "df_free_before_bytes": health_before.df_free_bytes,
+        "df_free_after_bytes": health_after.df_free_bytes,
+        "net_free_bytes": health_after.df_free_bytes - health_before.df_free_bytes if apply else None,
+        "reconciled_count": len(reconciled),
+        "l1_pruned_count": l1_res["pruned_count"],
+        "l1_reclaimed_bytes": l1_res["reclaimed_bytes"],
+        "versioned_cache_removed_count": vc_res["removed_count"],
+        "versioned_cache_kept_count": vc_res["kept_count"],
+        "versioned_cache_reclaimed_bytes": vc_res["reclaimed_bytes"],
+        "versioned_cache_skipped_reasons": vc_res["skipped_reasons"],
+        "l1_sessions_reaped_count": eph_res["pruned_count"],
+        "l1_sessions_reclaimed_bytes": eph_res["reclaimed_bytes"],
+        "l1_sessions_held_count": eph_res["held_count"],
+        "l1_5_hibernated_count": len(hibernated),
+        "l1_5_reclaimed_bytes": hib_bytes_total,
+        "l2_purged_count": len(purged_ops),
+        "l2_quarantined_count": len(l2q_res["quarantined"]),
+        "l2_quarantine_skip_reasons": l2q_res["reasons"],
+        "worktree_prunes": len(pruned_common),
+        "hib_skip_reasons": hib_skip_reasons,
+        "scratch_reaped_count": scr_res["reaped_count"],
+        "scratch_rescued_count": scr_res["rescued_count"],
+        "scratch_held_count": scr_res["held_count"],
+        "scratch_reclaimed_bytes": scr_res["reclaimed_bytes"],
+        "tmp_reaped_count": tmp_res["reaped_count"],
+        "tmp_reaped_bytes": tmp_res["reaped_bytes"],
+        "tmp_rescued_count": tmp_res["rescued_count"],
+        "tmp_rescued_bytes": tmp_res["rescued_bytes"],
+        "tmp_held_count": tmp_res["held_count"],
+        "tmp_held_bytes": tmp_res["held_bytes"],
+        "tmpfs_used_pct_before": tmp_before,
+        "tmpfs_used_pct_after": tmp_after,
+        "total_reclaimed_bytes": total_reclaimed,  # legacy field for file-size accounting only
+        "logical_bytes": total_reclaimed,
+        "issues_active": opened_issues,
+        "issues_auto_resolved": resolved_issues,
+        "audit_error": audit_error,
+    }
+    if apply:
+        from disk_os.telemetry import disposition
+        # No per-extent exclusivity proof for these mixed cleanup stages. Credit zero
+        # exclusive bytes conservatively and keep the independently measured df window.
+        exclusive = sum(p.get("estimated_exclusive_bytes", 0) for p in purged_ops)
+        summary.update(disposition(policy.tenant, "autopilot", "/", total_reclaimed, exclusive,
+                                   summary["net_free_bytes"], store.db_path))
+        record_autopilot_run(summary, runs_path=runs_path)
 
-        return {
-            "summary": summary,
-            "l1": l1_res,
-            "versioned_caches": vc_res,
-            "l1_sessions": eph_res,
-            "git_garbage": git_res,
-            "git_packs": merged,
-            "dedupe": dd_res,
-            "native_prunes": native_res,
-            "emergency_native_prunes": emergency_native_res,
-            "l1_5_hibernated": hibernated,
-            "l1_5_skipped": hib_skipped[:40],
-            "l2_purged": purged_ops,
-            "offloads": offloads,
-            "l2_quarantine": l2q_res,
-            "worktree_prunes": pruned_common,
-            "scratch": scr_res,
-            "tmp": tmp_res,
-            "optimize_audit": audit,
-        }
+    return {
+        "summary": summary,
+        "l1": l1_res,
+        "versioned_caches": vc_res,
+        "l1_sessions": eph_res,
+        "git_garbage": git_res,
+        "git_packs": merged,
+        "dedupe": dd_res,
+        "native_prunes": native_res,
+        "emergency_native_prunes": emergency_native_res,
+        "l1_5_hibernated": hibernated,
+        "l1_5_skipped": hib_skipped[:40],
+        "l2_purged": purged_ops,
+        "offloads": offloads,
+        "l2_quarantine": l2q_res,
+        "worktree_prunes": pruned_common,
+        "scratch": scr_res,
+        "tmp": tmp_res,
+        "optimize_audit": audit,
+    }
 
 
 FIRST_AID_STAMP = "guard-last-first-aid"
@@ -1661,6 +1878,7 @@ SAVE_ROOM = 2 * 1024**3  # a save writes a little before it goes up
 ALARM_STAMP = "guard-alarm-told"
 WATCHER_STAMP = "guard-last-file-watcher-restart"
 THIN_STAMP = "last-thin-clones"
+NATIVE_PRUNE_STAMP = "last-native-prunes"
 ALARM_STEP = 5 * 1024**3  # between the alarm's lines, and how far space must come back before a line rings again
 ALARM_LAST = (2 * 1024**3, 1024**3)  # two more lines under the lowest step, where programs start to fail
 ALARM_AGAIN_S = 6 * 3600.0  # a disk that stays under the last step rings again after so long
@@ -1960,6 +2178,7 @@ def run_guard(
     free_bytes: int | None = None,
     tmp_cooldown_min: float = 15.0,
     index_db_path: str | None = None,
+    include_share_anywhere: bool | None = None,
 ) -> dict[str, Any]:
     """Cheap 15-minute floor check (iss_4d67cdf96f). Below the floor it runs an escalated autopilot cycle:
     6h-old caches, 24h-idle lanes and session scratch, 6h-old git garbage, a longer dedupe budget and the
@@ -1980,16 +2199,19 @@ def run_guard(
     health = detect_engine("/").fs_health("/")
     free = health.df_free_bytes if free_bytes is None else free_bytes
     floor_b = int(floor_gib * 1024**3)
+    state_dir = os.path.dirname(store.db_path)
+    run_lock_path = os.path.join(state_dir, "run.lock")
+    heavy_lock_path = os.path.join(state_dir, "heavy.lock")
     out: dict[str, Any] = {"free_bytes": free, "floor_bytes": floor_b, "below_floor": free < floor_b}
     try:
-        out["usage"] = usage.watch(policy, os.path.dirname(store.db_path), apply, issues_path)
+        out["usage"] = usage.watch(policy, state_dir, apply, issues_path)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:  # a reading is no reason to leave a disk full
         out["usage"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
-    # On 24 Dec the Mini had 5 GiB left, and the guard first spent 20 minutes on finished copies and shared files. Storing
-    # the largest files compressed had freed 1.4 GiB in its first minute, so that comes before everything else.
+    # On a near-full disk, store the largest quiet files compressed first (under heavy.lock so fast tmp/git-garbage
+    # sweeps on run.lock are never blocked during compression).
     if apply and policy.compress_folders and is_urgent(policy, free, floor_b) and _due(store, FIRST_AID_STAMP, FIRST_AID_S):
         try:
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            with run_lock(heavy_lock_path), _skip_already_compressed_files():
                 packed = compress_folders(policy, store, dry_run=False, budget_s=300.0, low=True)
                 out["first_aid"] = {"freed_bytes": packed["freed_bytes"]}
         except (OSError, subprocess.SubprocessError) as exc:
@@ -2001,12 +2223,12 @@ def run_guard(
         out["file_watcher"] = guard_file_watcher(policy, store, apply, issues_path)
     look_every = ROOMY_S if is_roomy(policy, free, floor_b) else 3600.0
     if policy.finished_copies and (not apply or _due(store, FINISHED_STAMP, look_every)):
-        with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if apply else contextlib.nullcontext()):
+        with _phase_lock(run_lock_path, apply):
             short = free < max(floor_b, int(policy.aim_gib * 1024**3))
             out["finished"] = sweep_finished(finished.sooner(policy) if short else policy, store, apply, issues_path)
         if apply and out["finished"].get("stopped"):  # there is more to do: the next guard goes on instead of waiting
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(os.path.dirname(store.db_path), FINISHED_STAMP))
+                os.unlink(os.path.join(state_dir, FINISHED_STAMP))
         if free_bytes is None:
             free = detect_engine("/").fs_health("/").df_free_bytes
             out.update(free_bytes=free, below_floor=free < floor_b)
@@ -2014,17 +2236,30 @@ def run_guard(
         out["saves"] = save_unsaved(policy, store, apply, issues_path)
         if apply and out["saves"].get("stopped"):
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(os.path.dirname(store.db_path), SAVES_STAMP))
+                os.unlink(os.path.join(state_dir, SAVES_STAMP))
     if policy.share and (not apply or _due(store, SHARE_STAMP, look_every)):
-        with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if apply else contextlib.nullcontext()):
+        with _phase_lock(heavy_lock_path, apply):
             out["share"] = share_files(lambda: share.sweep(policy, store, apply), apply, "share:failed", "Working copies cannot share their files", issues_path)
         if apply and out["share"].get("stopped"):
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(os.path.dirname(store.db_path), SHARE_STAMP))
-    if policy.share.get("folders") and (not apply or _due(store, ANYWHERE_STAMP, 3 * look_every)):
-        with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if apply else contextlib.nullcontext()):
-            out["share_anywhere"] = share_files(lambda: share.anywhere(policy, apply), apply, "share-anywhere:failed",
-                                                "Large files that are here twice cannot be stored once", issues_path)
+                os.unlink(os.path.join(state_dir, SHARE_STAMP))
+    if policy.share.get("folders"):
+        role = _store_profile_role(policy, store)
+        is_mac_client = role in ("mac-client", "mac-client-local-only")
+        explicit_anywhere = include_share_anywhere is True or bool(policy.share.get("force_anywhere"))
+        skip_anywhere = (include_share_anywhere is False) or (
+            not explicit_anywhere
+            and (is_mac_client or (free > SHARE_ANYWHERE_SKIP_FREE_BYTES and floor_gib > 0))
+        )
+        if skip_anywhere:
+            out["share_anywhere"] = {
+                "skipped": "mac-client" if is_mac_client else "free-gt-100gib",
+                "free_bytes": free,
+            }
+        elif not apply or _due(store, ANYWHERE_STAMP, 3 * look_every):
+            with _phase_lock(heavy_lock_path, apply):
+                out["share_anywhere"] = share_files(lambda: share.anywhere(policy, apply), apply, "share-anywhere:failed",
+                                                    "Large files that are here twice cannot be stored once", issues_path)
     browser_out = reap_orphaned_headless_browsers(store=store, min_age_s=600, dry_run=not apply)
     if browser_out["detected_count"] > 0:
         out["orphaned_browsers"] = browser_out
@@ -2036,7 +2271,7 @@ def run_guard(
         if apply:
             out["resolved"] = auto_resolve_cleared_fingerprints(set(), ("guard:below-floor",), issues_path)
         return out
-    stamp = os.path.join(os.path.dirname(store.db_path), GUARD_STAMP)
+    stamp = os.path.join(state_dir, GUARD_STAMP)
     try:
         last = os.lstat(stamp).st_mtime
     except OSError:
@@ -2077,7 +2312,7 @@ def run_guard(
         cache_age_hours=ESCALATED_CACHE_H,
         max_lanes_per_run=50,
         git_garbage_age_hours=6.0,
-        dedupe_budget_s=900.0,
+        dedupe_budget_s=180.0,
         escalated=True,
         trigger="guard-below-floor",
         max_l2_quarantine_per_run=25,

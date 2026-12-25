@@ -108,10 +108,19 @@ class MemoryTests(unittest.TestCase):
         )
         self.assertEqual(mem["status"], "ok")
         self.assertEqual(mem["mem_source"], "vm_stat_free_inactive")
-        self.assertEqual(mem["mem_avail_bytes"], 3 * 1024**3)
+        # vm_stat splits kernel free_count into "Pages free" + "Pages speculative";
+        # purgeable and file-backed overlap active/inactive and stay excluded.
+        self.assertEqual(mem["mem_avail_bytes"], (65536 + 32768 + 131072) * 16384)
         self.assertEqual(mem["memorystatus_level"], 69)
         self.assertEqual(mem["swap_used_bytes"], 8912896)
         self.assertEqual(pressure.memory_pressure_reasons(mem), ["memory-pressure"])
+        mem_no_spec = self.mac(
+            "hw.memsize: 17179869184\nkern.memorystatus_level: 69\n"
+            "kern.memorystatus_vm_pressure_level: 1\nvm.swapusage: total = 1024.00M used = 8.50M free = 1015.50M\n",
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free: 65536.\nPages inactive: 131072.\n",
+        )
+        self.assertEqual(mem_no_spec["mem_avail_bytes"], 3 * 1024**3)
 
     def test_mac_partial_sysctl_does_not_shift_fields_or_invent_ram(self) -> None:
         mem = self.mac("hw.memsize: 17179869184\nkern.memorystatus_level: 69\n", "Pages free: 99.\n", rc=1)

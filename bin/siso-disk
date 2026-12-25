@@ -3,9 +3,286 @@
 import os
 import sys
 
+# On macOS, Apple CLT ships Python 3.9 which cannot run modern type syntax; re-exec with Python >= 3.10.
+if sys.platform == "darwin" and sys.version_info < (3, 10) and os.environ.get("SISO_DISK_REEXEC") != "1":
+    import subprocess
+
+    _self_real = os.path.realpath(sys.executable)
+    for _cand in (
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        os.path.expanduser("~/.local/share/mise/shims/python3"),
+    ):
+        if not (os.path.isfile(_cand) and os.access(_cand, os.X_OK)):
+            continue
+        if os.path.realpath(_cand) == _self_real:
+            continue
+        try:
+            _chk = subprocess.run(
+                [_cand, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if _chk.returncode == 0:
+            os.environ["SISO_DISK_REEXEC"] = "1"
+            _flags = ["-B"] if sys.dont_write_bytecode else []
+            os.execv(_cand, [_cand] + _flags + sys.argv)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+_FAST_CMDS = ("capacity", "fingerprint", "fast-audit")
+
+
+def _detect_fast_cmd(argv):
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--json":
+            i += 1
+        elif tok in ("--policy", "--db", "--state-db"):
+            i += 2
+        elif tok.startswith(("--policy=", "--db=", "--state-db=")):
+            i += 1
+        elif tok.startswith("-"):
+            return None
+        else:
+            return tok if tok in _FAST_CMDS else None
+    return None
+
+
+def _dump_json_envelope(ok, elapsed_ms, data, hints=None):
+    import json
+
+    return json.dumps(
+        {
+            "schema": "siso-disk.cli.v1",
+            "ok": ok,
+            "elapsed_ms": elapsed_ms,
+            "data": data,
+            "hints": hints or [],
+        },
+        indent=2,
+        sort_keys=False,
+    )
+
+
+def _format_bytes(num):
+    sign = "-" if num < 0 else ""
+    val = float(abs(num))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{sign}{val:.2f} {unit}" if unit != "B" else f"{sign}{int(val)} B"
+        val /= 1024.0
+    return f"{sign}{val:.2f} TiB"
+
+
+def _size(n):
+    return _format_bytes(n) if n is not None else "unknown"
+
+
+def _default_lease_db():
+    state_home = os.environ.get(
+        "XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state")
+    )
+    return os.path.join(state_home, "siso-disk", "state.sqlite")
+
+
+def _run_fast_cmd(cmd, argv):
+    """Fast-path dispatch for hot read-only commands without importing disk_os.cli."""
+    import argparse
+    import sqlite3
+    import subprocess
+    import time
+
+    t0 = time.monotonic()
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--policy", default=argparse.SUPPRESS, help="Path to private disk policy JSON")
+    common.add_argument("--db", default=argparse.SUPPRESS, help="Path to local index.sqlite")
+    common.add_argument("--state-db", default=argparse.SUPPRESS, help="Path to local lease/intent state.sqlite")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit strict JSON envelope")
+
+    parser = argparse.ArgumentParser(prog="siso-disk")
+    parser.add_argument("--policy", default=None)
+    parser.add_argument("--db", default=None)
+    parser.add_argument("--state-db", default=None)
+    parser.add_argument("--json", action="store_true", default=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    if cmd == "fast-audit":
+        p_fa = sub.add_parser(
+            "fast-audit",
+            parents=[common],
+            help="Sub-second C11 native host storage audit (df, tmpfs, loops, btrfs, pnpm, tmp, VM disks)",
+        )
+        p_fa.add_argument("--roots", nargs="*", default=None, help="Optional extra roots to check for pnpm stores, tmp dirs, and VM disks")
+    elif cmd == "fingerprint":
+        fp = sub.add_parser(
+            "fingerprint",
+            parents=[common],
+            help="Attribute unexplained growth since the last five-minute reading",
+        )
+        fp.add_argument("--path", default="/")
+    elif cmd == "capacity":
+        cap = sub.add_parser(
+            "capacity",
+            parents=[common],
+            help="Check disk, RAM and processors before a fan-out (exit 3 unless the full request fits)",
+        )
+        cap.add_argument("--task-class", help="Use a named local workload budget")
+        cap.add_argument(
+            "--profile",
+            choices=("linux-vps", "linux-workstation", "mac-client", "mac-client-local-only", "mac-server"),
+            help="Default disk floor by role",
+        )
+        cap.add_argument("--floor", type=float, help="Override disk floor in GiB")
+        cap.add_argument("--jobs", type=int, default=1, help="Concurrent workers requested")
+        cap.add_argument("--disk-gib", type=float, default=0, help="Peak incremental disk use per worker")
+        cap.add_argument("--ram-gib", type=float, default=0, help="Peak RAM per worker (10%% of effective memory kept in reserve)")
+        cap.add_argument("--cores", type=float, help="Processors per worker, 0.1 and up.")
+        cap.add_argument("--path", default=".", help="Existing target on the worker filesystem (default current directory)")
+        cap.add_argument("--replay", action="store_true", help="Also replay 7 days of local host RAM and root disk observations")
+        cap.add_argument("--no-cpu", action="store_true", help="Skip the one-second processor sample")
+
+    args = parser.parse_args(argv)
+    policy = None
+    if cmd != "fast-audit" or args.policy is not None or os.environ.get("SISO_DISK_POLICY"):
+        from disk_os.policy import Policy
+
+        try:
+            policy = Policy.load(args.policy)
+        except (ValueError, OSError):
+            print("REFUSED: invalid policy")
+            return 2
+
+    state_db = args.state_db or _default_lease_db()
+    hints = []
+    code = 0
+
+    try:
+        if cmd == "fast-audit":
+            from disk_os import native_fast
+
+            fa_fn = getattr(native_fast, "native_fast_audit", None)
+            res = fa_fn(extra_roots=args.roots) if callable(fa_fn) else None
+            if res is None:
+                from disk_os import atlas as _atlas_mod
+
+                res = _atlas_mod.python_fast_audit_cli(policy, extra_roots=args.roots)
+            data = res
+        elif cmd == "fingerprint":
+            from disk_os import fingerprint
+
+            data = fingerprint.fingerprint(policy, args.path, state_db)
+        elif cmd == "capacity":
+            import math
+            from disk_os.capacity import Workload, capacity, gib_bytes, thousandths
+            from disk_os.fleet import GUARD_FLOOR_GIB, installed_profile
+
+            profile = args.profile or installed_profile()
+            floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
+            disk, ram = gib_bytes(args.disk_gib), gib_bytes(args.ram_gib)
+            millicores = 0 if args.cores is None else thousandths(args.cores)
+            if args.task_class:
+                from disk_os import telemetry
+
+                key = telemetry.workload_key(policy.tenant, profile, args.path, args.task_class)
+                budgets = telemetry.learned(key, state_db)
+                if budgets:
+                    disk = max(disk, math.ceil(budgets[0] * telemetry.MIB))
+                    ram = max(ram, math.ceil(budgets[1] * telemetry.MIB))
+                if args.cores is None:
+                    cores = telemetry.recent(key, state_db)[0]
+                    millicores = thousandths(cores) if cores else 0
+            job = Workload(args.jobs, disk, ram, gib_bytes(floor), millicores)
+            data = capacity(job, args.path, args.replay, sample_cpu=not args.no_cpu)
+            if data["decision"] != "ready":
+                code = 3
+                hints.append(
+                    "Reduce concurrency or defer and recheck. Inspect pressure for RAM and processors, and blame for disk growth."
+                )
+        else:
+            return 2
+    except (KeyError, ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        err_code = getattr(exc, "exit_code", 2)
+        if args.json:
+            print(_dump_json_envelope(False, elapsed_ms, {"error": str(exc), "exit_code": err_code}, []))
+        else:
+            print(f"REFUSED ({err_code}): {exc}")
+        return err_code
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    if args.json:
+        print(_dump_json_envelope(code == 0, elapsed_ms, data, hints))
+    elif cmd == "fast-audit":
+        df_raw = data.get("df") or {}
+        df = df_raw.get("root") if isinstance(df_raw.get("root"), dict) else df_raw
+        print(
+            f"FAST-AUDIT ({data.get('os', '?')}/{data.get('arch', data.get('fs', '?'))}) [{elapsed_ms}ms, native={data.get('elapsed_ms', 0)}ms]: "
+            f"free={_format_bytes(int(df.get('free_bytes', 0)))} / {_format_bytes(int(df.get('total_bytes', 0)))}"
+        )
+        for m in data.get("tmpfs") or []:
+            if float(m.get("used_pct", 0.0)) >= 10.0:
+                print(f"  [TMPFS ] {m.get('mount')}  used={m.get('used_pct', 0):.1f}% ({_format_bytes(int(m.get('used_bytes', 0)))})")
+        for lp in data.get("leaked_loops") or []:
+            print(f"  [LOOP  ] {lp.get('device')}  {_format_bytes(int(lp.get('size_bytes', 0)))}  backing={lp.get('backing_file')}")
+        for ps in data.get("pnpm_stores") or []:
+            vers = ps.get("versions") or []
+            if len(vers) >= 2:
+                print(f"  [PNPM  ] {ps.get('path')}  versions={','.join(str(v) for v in vers)}")
+        for td in data.get("tmp_summary") or data.get("tmp_dirs") or []:
+            cnt = int(td.get("total_entries", td.get("entry_count", 0)))
+            old = int(td.get("older_than_12h", td.get("old_12h_count", 0)))
+            if cnt >= 500:
+                print(f"  [TMPDIR] {td.get('path')}  entries={cnt} (>12h={old})")
+        for vm in data.get("vm_disks") or []:
+            print(
+                f"  [VMDISK] {vm.get('path')}  alloc={_format_bytes(int(vm.get('allocated_bytes', 0)))} / "
+                f"logical={_format_bytes(int(vm.get('logical_bytes', 0)))}"
+            )
+    elif cmd == "capacity":
+        print(
+            f"CAPACITY {data['decision']} [{elapsed_ms}ms]  workers={data['jobs_fit']}/{data['jobs_requested']}  "
+            f"disk={_size(data['free_bytes'])} free (floor {_size(data['floor_bytes'])})  "
+            f"RAM={_size(data['ram_avail_bytes'])} available ({_size(data['ram_budget_bytes'])} after reserves)  "
+            + (
+                f"processors={data['cores_idle']:.1f} idle of {data['cores_total']:g}"
+                if data["cores_total"]
+                else "processors=unknown"
+            )
+        )
+        if data["active_jobs"]:
+            print(
+                f"  already claimed by {data['active_jobs']} workers: {_size(data['claimed_disk_bytes'])} disk, "
+                f"{_size(data['claimed_ram_bytes'])} RAM, {data['claimed_cores']:g} processors"
+            )
+        if data["reasons"]:
+            print(
+                f"  {', '.join(data['reasons'])}  shortfall: disk {_size(data['disk_shortfall_bytes'])}, "
+                f"RAM {_size(data['ram_shortfall_bytes'])}"
+                + (f", processors {data['cores_shortfall']:g}" if data["cores_shortfall"] else "")
+            )
+        if "replay" in data:
+            r = data["replay"]
+            print(
+                f"  7d host, root disk: {r['samples']} samples, {r['below_floor']} below floor  "
+                + " ".join(f"{k}={v}" for k, v in r["decisions"].items())
+            )
+        for hint in hints:
+            print(f"Hint: {hint}")
+    else:
+        print(f"{cmd.upper()} [{elapsed_ms}ms]: {data}")
+        for hint in hints:
+            print(f"Hint: {hint}")
+    return code
+
 
 if __name__ == "__main__":
     # This one stands in front of every test run on the machine, so it loads only what it needs.
@@ -18,6 +295,9 @@ if __name__ == "__main__":
         from disk_os.share import at_birth
 
         raise SystemExit(at_birth())
+    _fast = _detect_fast_cmd(sys.argv[1:])
+    if _fast is not None:
+        raise SystemExit(_run_fast_cmd(_fast, sys.argv[1:]))
     from disk_os.cli import main
 
     raise SystemExit(main())

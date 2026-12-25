@@ -114,11 +114,76 @@ def _git(path: str, *args: str) -> str | None:
         return None
 
 
+def _resolve_git_paths_pure(path: str) -> tuple[Path, Path] | None:
+    """Resolve (toplevel, common_dir) by walking up to `.git` using pure file reads (no git subprocess).
+
+    Returns None only when GIT_DIR/GIT_WORK_TREE overrides are set or a `.git` file is unreadable/malformed.
+    """
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        return None
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        return None
+    start = resolved.parent if resolved.is_file() else resolved
+    for cur in (start, *start.parents):
+        dot_git = cur / ".git"
+        try:
+            st = dot_git.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if resolved == dot_git or dot_git in resolved.parents:
+                return (resolved, resolved)
+            if not ((dot_git / "HEAD").is_file() or (dot_git / "objects").is_dir()):
+                continue
+            common = dot_git
+            commondir_f = dot_git / "commondir"
+            if commondir_f.is_file():
+                try:
+                    cd_raw = commondir_f.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+                    if cd_raw:
+                        common = (Path(cd_raw) if os.path.isabs(cd_raw) else (dot_git / cd_raw)).resolve()
+                except (OSError, IndexError):
+                    return None
+            return (cur, common.resolve())
+        if stat.S_ISREG(st.st_mode):
+            try:
+                first = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+            except (OSError, IndexError):
+                return None
+            if not first.startswith("gitdir:"):
+                return None
+            raw_gd = first.split(":", 1)[1].strip()
+            if not raw_gd:
+                return None
+            try:
+                gd = (Path(raw_gd) if os.path.isabs(raw_gd) else (cur / raw_gd)).resolve()
+            except OSError:
+                return None
+            common = gd
+            commondir_f = gd / "commondir"
+            if commondir_f.is_file():
+                try:
+                    cd_raw = commondir_f.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+                    if cd_raw:
+                        common = (Path(cd_raw) if os.path.isabs(cd_raw) else (gd / cd_raw)).resolve()
+                except (OSError, IndexError):
+                    return None
+            return (cur, common)
+    return (resolved, resolved)
+
+
 def workload_key(tenant: str, profile: str, path: str, task: str) -> tuple:
-    found = _git(path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
-    root, _, common = (found or path).partition("\n")
-    root = Path(root).resolve()
-    repo = str(Path(common).resolve() if common else root)
+    pure = _resolve_git_paths_pure(path)
+    if pure is not None:
+        root, common_path = pure
+        repo = str(common_path)
+    else:
+        found = _git(path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+        root_str, _, common = (found or path).partition("\n")
+        root = Path(root_str).resolve()
+        repo = str(Path(common).resolve() if common else root)
     digest = hashlib.sha256()
     for name in ("pnpm-lock.yaml", "yarn.lock", "package-lock.json", "bun.lock", "Cargo.lock",
                  "go.sum", "uv.lock", "poetry.lock", "requirements.txt"):
