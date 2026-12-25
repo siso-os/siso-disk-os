@@ -599,6 +599,15 @@ def prune_l1_caches(
     budget_s: float = 45.0,
 ) -> dict[str, Any]:
     """Prune strictly declared >24h L1 cache children (never roots, never .git/.env/mounts/live)."""
+    if not policy.cache_paths:
+        return {
+            "dry_run": dry_run,
+            "pruned_count": 0,
+            "reclaimed_bytes": 0,
+            "pruned": [],
+            "skipped": [],
+            "truncated": False,
+        }
     cutoff = time.time() - (min_age_hours * 3600.0)
     deadline = time.monotonic() + max(0.0, budget_s)
     my_uid = os.getuid()

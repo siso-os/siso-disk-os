@@ -185,6 +185,7 @@ class TestV60NativeSubcommands(unittest.TestCase):
         self.assertIsNotNone(res)
         assert res is not None
         self.assertTrue(res["ok"])
+        self.assertFalse(res["truncated"])
         self.assertGreater(int(res["pids_scanned"]), 0)
         self.assertIsInstance(res["browser_starts"], list)
         self.assertIsInstance(res["browser_running"], bool)

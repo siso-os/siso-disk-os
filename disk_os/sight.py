@@ -439,6 +439,9 @@ def walk_fast(
                 kwargs["mem_limit_mib"] = MEMORY >> 20
             if has_var_kw or "timeout_s" in params:
                 kwargs["timeout_s"] = max(10.0, float(budget_s or 300.0) + 15.0)
+            if has_var_kw or "build" in params:
+                # Strictly read-only survey: never compile or create ~/.cache inside the measured HOME.
+                kwargs["build"] = False
             try:
                 res = fn(top, **kwargs)
                 if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], dict) and isinstance(res[1], list):
@@ -518,7 +521,12 @@ def deleted_but_open() -> list[tuple[str, int]]:
         native_live = _native_fn("native_live_procs")
         if native_live is not None:
             try:
-                data = native_live(include_fds=False, include_unlinked=True)
+                data = native_live(include_fds=False, include_unlinked=True, build=False)
+            except TypeError:
+                try:
+                    data = native_live(include_fds=False, include_unlinked=True)
+                except Exception:
+                    data = None
             except Exception:
                 data = None
             if isinstance(data, dict) and data.get("ok") and isinstance(data.get("open_unlinked"), list):

@@ -293,13 +293,16 @@ def _collect_live_bundle(prefixes: tuple[str, ...]) -> tuple[set[str], bool, boo
         fn = getattr(nf, "native_live_procs", None) if nf is not None else None
         if callable(fn):
             try:
+                is_darwin = platform.system() == "Darwin"
                 res = fn(
                     include_fds=True,
                     include_maps=True,
                     map_prefixes=prefixes,
-                    include_argv=(platform.system() == "Darwin"),
+                    include_argv=is_darwin,
                     include_browsers=True,
                     exclude_self_pid=os.getpid(),
+                    budget_ms=4000 if is_darwin else 2500,
+                    timeout_s=6.0 if is_darwin else 4.0,
                 )
             except Exception:
                 res = None

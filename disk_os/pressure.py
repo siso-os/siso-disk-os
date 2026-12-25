@@ -310,7 +310,13 @@ def collect_memory() -> dict[str, Any]:
         native_cap = _native_fn("native_capacity")
         if native_cap is not None:
             try:
-                data = native_cap(path="/", cpu_sample_ms=0)
+                # Strictly read-only probe: never cold-compile or create ~/.cache during capacity/memory checks.
+                data = native_cap(path="/", cpu_sample_ms=0, build=False)
+            except TypeError:
+                try:
+                    data = native_cap(path="/", cpu_sample_ms=0)
+                except Exception:
+                    data = None
             except Exception:
                 data = None
             if isinstance(data, dict):
@@ -551,7 +557,12 @@ def _probe_tmpfs(paths: tuple[str, ...] = ("/tmp", "/dev/shm")) -> list[dict[str
         native_cap = _native_fn("native_capacity")
         if native_cap is not None:
             try:
-                data = native_cap(path="/", cpu_sample_ms=0, tmpfs_paths=list(paths))
+                data = native_cap(path="/", cpu_sample_ms=0, tmpfs_paths=list(paths), build=False)
+            except TypeError:
+                try:
+                    data = native_cap(path="/", cpu_sample_ms=0, tmpfs_paths=list(paths))
+                except Exception:
+                    data = None
             except Exception:
                 data = None
             if isinstance(data, dict) and isinstance(data.get("tmpfs"), list):

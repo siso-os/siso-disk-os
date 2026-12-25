@@ -84,7 +84,7 @@ class CapacityTests(unittest.TestCase):
             self.assertNotIn("private", Path(path).read_text())
 
     def test_cli_no_writes_no_paths_even_when_unknown(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp, "XDG_STATE_HOME": tmp}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp, "XDG_STATE_HOME": tmp, "XDG_CACHE_HOME": ""}):
             def invoke(*params):
                 raw = io.StringIO()
                 with contextlib.redirect_stdout(raw):
