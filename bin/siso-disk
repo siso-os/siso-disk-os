@@ -13,6 +13,11 @@ if __name__ == "__main__":
         from disk_os.gate import main
 
         raise SystemExit(main(sys.argv[2:]))
+    # Git waits for this one after each new working copy.
+    if sys.argv[1:] == ["share", "--born"]:
+        from disk_os.share import at_birth
+
+        raise SystemExit(at_birth())
     from disk_os.cli import main
 
     raise SystemExit(main())

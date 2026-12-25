@@ -50,11 +50,13 @@ It looks in `worktree_roots`, in `more_roots` and among the whole clones in `pri
 
 A copy goes when its remote lists its commit, nothing in it is unsaved and nobody uses it. It has to be idle for `landed_hours` once the work is in the default branch or its branch is gone from the remote, and for `pushed_hours` before that. `joined_hours` is for work that another branch on the remote has already taken in and gone on from, as when several branches are joined into one before they land. Without `pushed_hours` and `joined_hours`, only landed work goes. `rebuilt` names ignored folders a build makes again. `siso-disk finished` says which would go and why each other one stays. `siso-disk undo OP_ID` checks a removed copy out again.
 
+Work that is not on GitHub would keep its copy here for ever. With `"saved_hours": 72` the guard sends it there once an hour: `siso-disk save` shows which copies need it, `--apply` does it. Unsaved files and unpushed commits go to a hidden ref of the repository's own origin when that is private. For a public one, `"save_to": {"owner/name": "https://github.com/owner/private-one.git"}` names a private place, and without it nothing is sent. `"owner/*"` names one for every public repository of that owner. Name an archived repository in full: GitHub refuses pushes to it, even when it is private. The copy is left as it is. After 72 quiet hours it may go like any other, and `undo` brings the unsaved files back too. A copy with private files, data or a file over 25 MB stays. What could not be saved is listed in one open issue.
+
 `"alarm": {"below_gib": 25, "command": ["notify-owner"]}` tells one person when free space is still under the line after the guard's clean-up. The text comes on standard input. It is sent once, and again only after free space has been 5 GiB above the line.
 
 Below the floor, the guard runs an emergency clean-up. It skips that when the last one freed under 256 MiB and less than 1 GiB more has become old enough to touch since. The whole-disk snapshots say so: folders whose last write has just passed the age limit, and what the others gained. It then writes on the open low-space issue who holds the disk: the biggest, and what grew most in three hours, with owners. A clean-up still runs every 12 hours while the disk is short, because a small part of a busy folder can go quiet unseen. A missing snapshot, an error in the last run, or a dedupe that was put off and could now run always means a clean-up runs.
 
-Owners come from the policy file, `"owners": {"~/path": "name"}` or `{"~/path": {"owner": "name", "limit_gib": 5}}`, where the deepest entry wins. Without one, whoever leased the folder is named. After each whole-disk snapshot, a folder over its limit opens an issue, and so does a folder over 2 GiB without an owner or a limit. Each closes by itself once that is put right. An emergency clean-up leaves the audit to the daily run, because the audit frees nothing.
+Owners come from the policy file, `"owners": {"~/path": "name"}` or `{"~/path": {"owner": "name", "limit_gib": 5}}`, where the deepest entry wins. Without one, whoever leased the folder is named. After each whole-disk snapshot, a folder over its limit opens an issue, and so does a folder over 2 GiB without an owner or a limit. Each closes by itself once that is put right. An emergency clean-up leaves the audit to the daily run, because the audit frees nothing. The same holds for the guard's "still below the floor" issue, once free space is back above it, and for duplicate clones and unprotected git repositories, once the daily audit has looked at every one and no longer finds them. An issue seen again carries the numbers of now in its title.
 
 ## Processors
 
@@ -68,6 +70,22 @@ Owners come from the policy file, `"owners": {"~/path": "name"}` or `{"~/path": 
 - A tracked job's claim follows it. Memory it already holds shows in the machine's own readings, so only the rest stays claimed. When the job ends, nothing does, even if it leaves something running. Without `--track` the whole claim stays until that ends too.
 - A stated `--cores` always wins. State it for work in virtual machines or in databases started as daemons: that runs outside the job's own processes and is never measured.
 - Older installed versions keep working beside this one. They ignore the processors in a claim, and their own claims carry none.
+
+## Who used the machine
+
+```bash
+siso-disk usage --hours 24
+```
+
+prints each job's share of the processors, its highest reading and its memory. The guard takes a reading on every run and keeps 14 days, on this
+machine only. A job is a launchd label or a systemd unit, or else the program at the top of the line. To let a scheduled job make room
+by itself when nine tenths of a Mac is in use, name it in the policy:
+
+```json
+"processors": {"lower": ["com.example.backup-hourly"], "most": 3}
+```
+
+From `most` processors on, its processes move to the slow processors until they end. Services and agents are never moved.
 
 ## Jobs that wait for room
 

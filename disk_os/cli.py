@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import subprocess
 import os
 import sqlite3
+import sys
 import time
 from typing import Any
 
 from disk_os.archive import ArchiveError, archive_git_ref, preserve
-from disk_os import fingerprint, release, telemetry, tiering
-from disk_os.fleet import LOCAL_ONLY, STATES
-from disk_os import finished
-from disk_os.autopilot import alarm_lines, holders_in_words, optimize_audit, report_big_folders, run_autopilot, run_guard, sound_alarm, sweep_finished
+from disk_os import atlas as atlas_mod, core_reset, fingerprint, native_fast, release, telemetry, tiering
+from disk_os.fleet import LOCAL_ONLY, STATES, rollup_fleet_patterns
+from disk_os import finished, propose, router, share, usage
+from disk_os.autopilot import ALARM_LAST, ROOMY_S, URGENT_SURVEY_S, alarm_lines, full_speed, holders_in_words, is_roomy, is_urgent, optimize_audit, report_big_folders, run_autopilot, run_guard, save_unsaved, send_digest, sound_alarm, sweep_finished
 from disk_os.capacity import Workload, capacity, gib_bytes, run as run_budgeted, thousandths
 from disk_os.clones import unique_usage
 from disk_os.compress import compress_folders
@@ -30,8 +32,10 @@ from disk_os.fleet import GUARD_FLOOR_GIB, external_scan, install_agent, install
 from disk_os.fleet_plane import (
     VERSION,
     build_heartbeat,
+    burn_text,
     collect_fleet,
     default_notice_path,
+    display_node_id,
     node_labels,
     notify_low_disks,
     render_fleet_html,
@@ -49,7 +53,8 @@ from disk_os.mutator import (
 from disk_os.packs import merge_small_packs
 from disk_os.thin import thin_clones
 from disk_os.policy import Policy
-from disk_os.pressure import collect_cpu, collect_pressure
+from disk_os.pressure import collect_cpu, collect_pressure, format_memory_summary
+from disk_os.tracker import list_issues
 from disk_os.scratch import adopt_scratch, discover_scratch_entries, sweep_scratch
 from disk_os.holders import rows_of, surveys
 from disk_os.sight import explain
@@ -62,6 +67,7 @@ from disk_os.tmpwatch import (
 )
 from disk_os.autopilot import worktree_activity_ns
 from disk_os.scanner import (
+    SNAPSHOT_EVERY_S,
     _bounded_tree_size,
     default_state_db,
     dump_json_envelope,
@@ -603,6 +609,45 @@ def _finished_lines(found: dict[str, Any]) -> list[str]:
                     + (f"; back with: siso-disk undo {row['op_id']})" if row.get("op_id") else ")") for row in found["removed"]]
 
 
+def _saves_lines(found: dict[str, Any]) -> list[str]:
+    if not found.get("enabled"):
+        return []
+    lines = [f"UNSAVED WORK: {'saved' if found['apply'] else 'would save'} {len(found['saved'])}, already on GitHub "
+             f"{found['counts'].get('current', 0)}, only here {len(found['not_saved'])}."]
+    if found.get("stopped"):
+        lines.append("  It stopped before it had seen every copy. The next run goes on.")
+    return lines + [f"  {row['path']}" + (f" -> {row['ref']}" if row.get("ref") else "") for row in found["saved"]]
+
+
+def _share_lines(found: dict[str, Any]) -> list[str]:
+    if not found or found.get("off"):
+        return []
+    if "error" in found:
+        return [f"SHARED FILES: {found['error']}"]
+    left = ", ".join(f"{count} {why}" for why, count in sorted(found["skipped"].items(), key=lambda row: -row[1]))
+    lines = [f"SHARED FILES: {found['shared']} files {'now share' if found['mode'] == 'apply' else 'could share'} "
+             f"{format_bytes(found['shared_bytes'])}, {found['already']} did already. {found['copies']} copies read, "
+             f"{found['unchanged']} unchanged. Left alone: {left or 'none'}."]
+    if found["stopped"]:
+        lines.append("  It stopped before it had seen every copy. The next run goes on.")
+    lines += [f"  {row['copy']}: {row['why']}" for row in found["errors"][:5]]
+    return lines + [f"  {format_bytes(row['bytes']):>10s}  {row['files']:6d} files  {row['copy']}" for row in found["most"]]
+
+
+def _anywhere_lines(found: dict[str, Any]) -> list[str]:
+    if not found or found.get("off"):
+        return []
+    if "error" in found:
+        return [f"LARGE FILES: {found['error']}"]
+    left = ", ".join(f"{count} {why}" for why, count in sorted(found["skipped"].items(), key=lambda row: -row[1]))
+    lines = [f"LARGE FILES: {found['shared']} files {'now share' if found['mode'] == 'apply' else 'could share'} "
+             f"{format_bytes(found['shared_bytes'])}, {found['already']} did already. {found['files']} files had another of their size. "
+             f"Left alone: {left or 'none'}."]
+    if found["stopped"]:
+        lines.append("  Time ran out before it had seen every file. The next run meets the others.")
+    return lines + [f"  {format_bytes(row['bytes']):>10s}  {row['folder']}" for row in found["most"]]
+
+
 def _net(s: dict[str, Any]) -> str:
     return f"net-free={_size(s['net_free_bytes'])}" if s["mode"] == "apply" else "preview"
 
@@ -615,9 +660,7 @@ def _print_slowest(summary: dict[str, Any]) -> None:
 
 
 def _burn_text(burn: dict[str, Any]) -> str:
-    if burn["gbpd_7d"] < 0 or burn["days_to_floor"] < 0:
-        return "learning"
-    return f"{burn['gbpd_7d']:.2f}G/d"
+    return burn_text(burn)
 
 
 def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: int) -> None:
@@ -745,8 +788,11 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             print(f"  file watcher: {format_bytes(data['file_watcher'].get('bytes', 0))}, {data['file_watcher']['action']}")
         if data.get("snapshot", {}).get("taken"):
             print(f"  snapshot #{data['snapshot']['id']} taken in {data['snapshot']['seconds']}s")
-        for line in _finished_lines(data.get("finished") or {}):
+        for line in _finished_lines(data.get("finished") or {}) + _saves_lines(data.get("saves") or {}) + _share_lines(data.get("share") or {}) + _anywhere_lines(data.get("share_anywhere") or {}):
             print(f"  {line}")
+        if data.get("first_aid"):
+            a = data["first_aid"]
+            print(f"  FIRST AID, large files stored compressed: {a.get('error') or format_bytes(a['freed_bytes']) + ' freed'}")
         if data.get("cleared_tmp"):
             c = data["cleared_tmp"]
             print(f"  TEMPORARY FOLDERS: {c['error']}" if "error" in c else
@@ -764,6 +810,8 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             )
         if data.get("alarm"):
             print(f"  alarm: {data['alarm']}")
+        if data.get("digest"):
+            print(f"  digest to the owner: {data['digest']}")
         if data.get("why"):
             print(f"  {data['why']}\n  {data['holders']}")
         if data.get("tmp"):
@@ -789,11 +837,19 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
                 f"  {format_bytes(r['physical_bytes']):>11s}  {format_bytes(r['logical_bytes']):>11s}  "
                 f"{format_bytes(r['cross_shared_bytes']):>11s}  {r['path']}"
             )
+    elif cmd == "share":
+        for line in [data["hook"]] if "hook" in data else _anywhere_lines(data) if "files" in data else _share_lines(data):
+            print(line)
     elif cmd == "finished":
         for line in _finished_lines(data):
             print(line)
         for row in data["why"]:
             print(f"  stays {row['path']}: {row['reason']}")
+    elif cmd == "save":
+        for line in _saves_lines(data):
+            print(line)
+        for row in data["not_saved"]:
+            print(f"  only here {row['path']}: {row['reason']}")
     elif cmd == "dedupe":
         groups = data.get("groups") or [data]
         for g in groups:
@@ -923,6 +979,13 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             r = data["replay"]
             print(f"  7d host, root disk: {r['samples']} samples, {r['below_floor']} below floor  " +
                   " ".join(f"{k}={v}" for k, v in r["decisions"].items()))
+    elif cmd == "usage":
+        for line in usage.lines(data):
+            print(line)
+    elif cmd == "route":
+        print(router.format_route(data))
+    elif cmd == "propose-policy":
+        print(propose.format_proposals(data))
     elif cmd == "pressure":
         d = data.get("disk", {})
         m = data.get("memory", {})
@@ -930,7 +993,7 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         print(
             f"PRESSURE ({data.get('os')}/{data.get('engine')}) [{elapsed_ms}ms]: "
             f"free={format_bytes(d.get('free_bytes', 0))} | structural={format_bytes(d.get('free_structural_bytes', 0))} "
-            f"| RAM={_size(m.get('mem_avail_bytes'))}/{_size(m.get('mem_total_bytes'))} ({m.get('mem_source') or 'unknown'}) "
+            f"| RAM={format_memory_summary(m)} "
             f"| swap_on_disk={_size(m.get('swap_on_disk_bytes'))} | vm_alloc={_size(v.get('total_allocated_bytes'))}"
         )
         print(f"  {_cores(data['cpu'])}")
@@ -946,24 +1009,125 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             f"floor={data['disk']['floor_gb']:.0f}G burn7d={_burn_text(data['burn'])} ttf={'learning' if data['burn']['days_to_floor'] < 0 else format(data['burn']['days_to_floor'], '.1f') + 'd'}"
         )
     elif cmd == "fleet":
-        if "html" in data:
+        if "patterns" in data:
+            print(
+                f"FLEET PATTERNS ({data.get('nodes_count', 0)} node(s), {data.get('total_events', 0)} valid, "
+                f"{data.get('rejected_events', 0)} rejected) [{elapsed_ms}ms]:"
+            )
+            for p in data.get("patterns", []):
+                print(
+                    f"  {p['pattern_id']:28s}  nodes={p['devices_affected']:2d}  occ={p['occurrences']:3d}  "
+                    f"est>={p['est_gib_low']:6.1f}G  score={p['impact_score']:7.1f}  rule={p['suggested_rule']}"
+                )
+            if not data.get("patterns"):
+                print("  (no validated INV-44 edge-case patterns found)")
+        elif "html" in data:
             print(data["html"])
         else:
             print(f"FLEET ({data.get('online_count', 0)}/{data.get('node_count', 0)} online) [{elapsed_ms}ms]:")
             for n in data.get("nodes", []):
                 hb = n.get("heartbeat")
+                nid = display_node_id(n) if n.get("canonical_id") else (hb.get("node", n.get("node", "?")) if hb else n.get("node", "?"))
                 if not hb:
-                    state = "NOT ENROLLED" if n.get("status") == "not-enrolled" else f"OFFLINE ({n.get('status')})"
-                    print(f"  {n.get('node','?'):12s}  {state}")
+                    state = ("LOCAL-ONLY" if n.get("status") == "local-only"
+                             else "NOT ENROLLED" if n.get("status") == "not-enrolled"
+                             else f"OFFLINE ({n.get('status')})")
+                    print(f"  {nid:12s}  {state}")
                 else:
                     if hb.get("v") == 2:
-                        print(f"  {n['node']} {STATES[hb['state']]} free={hb['free_mib']} MiB")
+                        print(f"  {nid} {STATES[hb['state']]} free={hb['free_mib']} MiB")
                         continue
                     print(
-                        f"  {hb['node']:12s}  {hb['role']:17s}  free={hb['disk']['free_gb']:5.1f}G "
+                        f"  {nid:12s}  {hb['role']:17s}  free={hb['disk']['free_gb']:5.1f}G "
                         f"(struct={hb['disk']['free_struct_gb']:5.1f}G, floor={hb['disk']['floor_gb']:.0f}G)  "
                         f"burn={_burn_text(hb['burn'])}  ttf={'learning' if hb['burn']['days_to_floor'] < 0 else format(hb['burn']['days_to_floor'], '5.1f') + 'd'}  p1={hb['ap']['p1']}"
                     )
+    elif cmd == "fast-audit":
+        df_raw = data.get("df") or {}
+        df = df_raw.get("root") if isinstance(df_raw.get("root"), dict) else df_raw
+        print(
+            f"FAST-AUDIT ({data.get('os', '?')}/{data.get('arch', data.get('fs', '?'))}) [{elapsed_ms}ms, native={data.get('elapsed_ms', 0)}ms]: "
+            f"free={format_bytes(int(df.get('free_bytes', 0)))} / {format_bytes(int(df.get('total_bytes', 0)))}"
+        )
+        for m in data.get("tmpfs") or []:
+            if float(m.get("used_pct", 0.0)) >= 10.0:
+                print(f"  [TMPFS ] {m.get('mount')}  used={m.get('used_pct', 0):.1f}% ({format_bytes(int(m.get('used_bytes', 0)))})")
+        for lp in data.get("leaked_loops") or []:
+            print(f"  [LOOP  ] {lp.get('device')}  {format_bytes(int(lp.get('size_bytes', 0)))}  backing={lp.get('backing_file')}")
+        for ps in data.get("pnpm_stores") or []:
+            vers = ps.get("versions") or []
+            if len(vers) >= 2:
+                print(f"  [PNPM  ] {ps.get('path')}  versions={','.join(str(v) for v in vers)}")
+        for td in data.get("tmp_summary") or data.get("tmp_dirs") or []:
+            cnt = int(td.get("total_entries", td.get("entry_count", 0)))
+            old = int(td.get("older_than_12h", td.get("old_12h_count", 0)))
+            if cnt >= 500:
+                print(f"  [TMPDIR] {td.get('path')}  entries={cnt} (>12h={old})")
+        for vm in data.get("vm_disks") or []:
+            print(
+                f"  [VMDISK] {vm.get('path')}  alloc={format_bytes(int(vm.get('allocated_bytes', 0)))} / "
+                f"logical={format_bytes(int(vm.get('logical_bytes', 0)))}"
+            )
+    elif cmd == "brief":
+        print(data.get("brief", ""))
+    elif cmd == "atlas":
+        if "brief" in data:
+            print(data["brief"])
+        else:
+            acc = data.get("accounting") or {}
+            print(
+                f"ATLAS ({data.get('role')}, {data.get('os')}/{data.get('fs_engine')}, source={data.get('walk_source')}) [{elapsed_ms}ms]: "
+                f"free={format_bytes(int(acc.get('df_free_bytes', 0)))} / {format_bytes(int(acc.get('df_total_bytes', 0)))}  |  "
+                f"unexplained={acc.get('unexplained_pct', 0.0):.1f}% ({'OK' if acc.get('inv43_ok') else 'WARN'})"
+            )
+            print(
+                f"  regions={len(data.get('regions') or [])}  git_repos={len(data.get('git_repos') or [])}  "
+                f"sqlite_dbs={len(data.get('sqlite_dbs') or [])}  edge_cases={len(data.get('edge_cases') or [])}"
+            )
+        files = data.get("files") or {}
+        if files:
+            print(f"  written: {files.get('atlas_md')} | {files.get('atlas_json')} | {files.get('edge_cases_jsonl')}")
+    elif cmd == "core-diff":
+        s = data.get("summary") or {}
+        print(
+            f"CORE-DIFF ({s.get('role')}) [{elapsed_ms}ms]: free={s.get('current_free_gib', 0):.1f} GiB "
+            f"(target {s.get('target_free_gib', 0):.1f} GiB)  |  "
+            f"safe={format_bytes(int(s.get('auto_safe_reclaim_bytes', 0)))} ({s.get('counts', {}).get('tier_auto_safe', 0)})  "
+            f"save={format_bytes(int(s.get('save_then_prune_bytes', 0)))} ({s.get('counts', {}).get('tier_save_then_prune', 0)})  "
+            f"reloc={format_bytes(int(s.get('relocate_offload_bytes', 0)))} ({s.get('counts', {}).get('tier_relocate_or_offload', 0)})  "
+            f"protected={s.get('counts', {}).get('tier_protected_report', 0)}"
+        )
+        for key, tag in (
+            ("tier_auto_safe", "SAFE "),
+            ("tier_save_then_prune", "SAVE "),
+            ("tier_relocate_or_offload", "RELOC"),
+            ("tier_protected_report", "PROT "),
+        ):
+            for it in (data.get(key) or [])[:8]:
+                print(
+                    f"  [{tag}] {format_bytes(int(it.get('bytes', 0))):>10s}  {it.get('kind', ''):24s}  "
+                    f"{it.get('path', '')}  ({it.get('reason', '')})"
+                )
+    elif cmd == "reset-to-core":
+        mode = "applied" if data.get("apply") else "dry-run"
+        print(
+            f"RESET-TO-CORE ({mode}, role={data.get('role')}, tier={data.get('tier')}) [{elapsed_ms}ms]: "
+            f"executed={data.get('executed_count', 0)} skipped={data.get('skipped_count', 0)} "
+            f"errors={data.get('error_count', 0)} net_free={format_bytes(int(data.get('net_free_bytes', 0)))}"
+        )
+        for ex in (data.get("executed") or [])[:15]:
+            print(f"  [DONE ] {ex.get('kind', ''):24s}  {ex.get('path', '')}  {ex.get('detail', '')}")
+        for err in (data.get("errors") or [])[:10]:
+            print(f"  [ERR  ] {err.get('kind', ''):24s}  {err.get('path', '')}  {err.get('error', '')}")
+        if not data.get("apply"):
+            plan = data.get("plan") or {}
+            s = plan.get("summary") or {}
+            print(
+                f"  preview: safe={format_bytes(int(s.get('auto_safe_reclaim_bytes', 0)))} "
+                f"({s.get('counts', {}).get('tier_auto_safe', 0)} items), "
+                f"save={format_bytes(int(s.get('save_then_prune_bytes', 0)))} "
+                f"({s.get('counts', {}).get('tier_save_then_prune', 0)} items). Re-run with --apply to execute."
+            )
     elif cmd == "duplicate-repos":
         dups = data.get("duplicate_clones", [])
         rogues = data.get("rogue_primary_worktrees", [])
@@ -1116,6 +1280,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_guard.add_argument("--floor", type=float, help="Free-space floor in GiB (default by installed profile)")
     p_guard.add_argument("--apply", action="store_true")
     p_guard.add_argument("--cooldown-hours", type=float, default=3.0)
+    p_guard.add_argument("--survey", type=float, metavar="SECONDS", help=argparse.SUPPRESS)  # only the survey: see `survey_apart`
 
     p_uniq = sub.add_parser("unique", parents=[common], help="Clone-aware physical bytes per region (du counts every clone in full)")
     p_uniq.add_argument("roots", nargs="+")
@@ -1134,6 +1299,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_fc = sub.add_parser("finished", parents=[common],
                           help="Working copies whose commit is on the remote with nothing unsaved (dry-run by default)")
     p_fc.add_argument("--apply", action="store_true", help="Remove them; `undo OP_ID` brings one back")
+
+    p_sv = sub.add_parser("save", parents=[common],
+                          help="Unsaved and unpushed work goes to a hidden ref of its own private repository (dry-run by default)")
+    p_sv.add_argument("--apply", action="store_true", help="Push it. The copy itself is not touched")
+
+    p_sh = sub.add_parser("share", parents=[common],
+                          help="Store once the source files that working copies have in common (dry-run by default, policy `share`)")
+    p_sh.add_argument("paths", nargs="*", help="Working copies (default: every one under the policy's share.roots)")
+    p_sh.add_argument("--apply", action="store_true", help="Share them. No file's contents, name or time changes")
+    p_sh.add_argument("--budget", type=float, default=600.0, help="Seconds")
+    p_sh.add_argument("--anywhere", action="store_true", help="Instead: any two large files under share.folders with the same bytes")
+    p_sh.add_argument("--hook", choices=("on", "off"), help="Whether Git calls this for each new copy, in your global Git settings")
 
     p_gg = sub.add_parser("git-garbage", parents=[common], help="Abandoned git temp files, small packs to merge, and old large files a remote holds (policy thin_clones)")
     p_gg.add_argument("--apply", action="store_true")
@@ -1216,6 +1393,8 @@ def build_parser() -> argparse.ArgumentParser:
     budget.add_argument("--path", default=".", help="Existing target on the worker filesystem (default current directory)")
     cap = sub.add_parser("capacity", parents=[common, budget], help="Check disk, RAM and processors before a fan-out (exit 3 unless the full request fits)")
     cap.add_argument("--replay", action="store_true", help="Also replay 7 days of local host RAM and root disk observations")
+    cap.add_argument("--no-cpu", action="store_true", help="Skip the one-second processor sample (disk and RAM only; "
+                     "ignored when processors are requested, by --cores or a learned --task-class)")
     run = sub.add_parser("run", parents=[budget], help="Claim peak disk, RAM and processors across cooperating jobs, then exec -- COMMAND")
     run.add_argument("--track", action="store_true", default=os.environ.get("SISO_DISK_TRACK") == "1",
                      help="Measure the run and learn from it. Its processors are free again when COMMAND ends. Without this, "
@@ -1225,6 +1404,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("argv", nargs=argparse.REMAINDER, help="-- COMMAND [ARG ...]")
 
     sub.add_parser("wait", help="Wait in front of a test run or build until its memory fits, at most 45 seconds, then claim it")
+
+    p_use = sub.add_parser("usage", parents=[common], help="Who used the processors and the memory, job by job (the guard takes a reading on every run)")
+    p_use.add_argument("--hours", type=float, default=24.0, help="How far back (default: 24, kept for 14 days)")
+    p_use.add_argument("--limit", type=int, default=15, help="How many jobs to print")
+    p_use.add_argument("--burst", action="store_true", help="Show the 60-second burst ring-buffer summary")
+    p_use.add_argument("--take-burst", action="store_true", help="Record one lightweight burst sample and exit")
+
+    p_rt = sub.add_parser("route", parents=[common], help="Pick the best host for a job using live disk/RAM/CPU and CI hold state")
+    p_rt.add_argument("--need", choices=("cpu", "ram", "disk", "ci", "any"), default="cpu", help="Resource bottleneck of the job")
+    p_rt.add_argument("--config", default=None, help="Path to fleet.json node roster")
+    p_rt.add_argument("--ci-hold-file", default=None, help="Optional CI budget hold JSON file (overrides policy ci_hold_file)")
+    p_rt.add_argument("--ci-command", default="", help="Optional CI command string to return when CI is eligible")
+
+    p_pp = sub.add_parser("propose-policy", parents=[common], help="Read-only feedback loop proposing policy.json additions from issues, caches, and held tmp")
 
     p_pres = sub.add_parser("pressure", parents=[common], help="Processor, RAM, swap, PSI, Lima/Colima VM sparse disk & Docker pressure probe (<1.8s)")
     p_pres.add_argument("--deep", action="store_true", help="Include Docker system df")
@@ -1241,7 +1434,130 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl.add_argument("--html", action="store_true", help="Emit T3 Code html_render-compliant dashboard HTML")
     p_fl.add_argument("--out", default=None, help="Write HTML or JSON output to file path")
     p_fl.add_argument("--notify-below", type=float, metavar="GB", help="Show a desktop notice for every machine with less free space than this")
+    p_fl.add_argument("--patterns", action="store_true", help="Roll up INV-44 privacy-safe edge-cases.jsonl observations across fleet")
+    p_fl.add_argument("--pattern-files", nargs="*", default=None, help="Explicit edge-cases.jsonl paths or node=path pairs for --patterns")
+
+    p_fa = sub.add_parser("fast-audit", parents=[common], help="Sub-second C11 native host storage audit (df, tmpfs, loops, btrfs, pnpm, tmp, VM disks)")
+    p_fa.add_argument("--roots", nargs="*", default=None, help="Optional extra roots to check for pnpm stores, tmp dirs, and VM disks")
+
+    p_at = sub.add_parser("atlas", parents=[common], help="Build regeneratable Disk Atlas (atlas.json, ATLAS.md, INV-44 edge-cases.jsonl)")
+    p_at.add_argument("--brief", action="store_true", help="Also emit the <600-token deterministic forensic brief")
+    p_at.add_argument("--no-walk", action="store_true", help="Skip full filesystem walk (fast git + audit + sqlite + provenance pass)")
+    p_at.add_argument("--no-write", action="store_true", help="Do not write atlas.json / ATLAS.md / edge-cases.jsonl to disk")
+    p_at.add_argument("--out-dir", default=None, help="Output directory (default ~/.local/state/siso-disk/atlas)")
+    p_at.add_argument("--walk-root", default=None, help="Root directory to walk (default home directory)")
+    p_at.add_argument("--no-native", action="store_true", help="Disable C11 native engine and use Python fallback")
+
+    p_br = sub.add_parser("brief", parents=[common], help="Emit <600-token deterministic forensic disk brief (Atlas + Core Diff)")
+    p_br.add_argument("--no-walk", action="store_true", help="Skip full filesystem walk (fast pass)")
+    p_br.add_argument("--no-write", action="store_true", help="Do not write atlas output files to disk")
+    p_br.add_argument("--out-dir", default=None, help="Optional atlas output directory")
+    p_br.add_argument("--walk-root", default=None, help="Optional walk root directory")
+    p_br.add_argument("--no-native", action="store_true", help="Disable C11 native engine")
+
+    p_cd = sub.add_parser("core-diff", parents=[common], help="Compute Current Disk minus Role Core Manifest across 4 safety tiers")
+    p_cd.add_argument("--no-walk", action="store_true", help="Skip full filesystem walk (fast pass)")
+    p_cd.add_argument("--no-native", action="store_true", help="Disable C11 native engine")
+
+    p_rc = sub.add_parser("reset-to-core", parents=[common], help="Safely converge disk toward its Role Core Manifest (dry-run by default)")
+    p_rc.add_argument("--apply", action="store_true", help="Execute allowed tier actions (default is read-only dry-run)")
+    p_rc.add_argument("--tier", choices=("safe", "save", "all"), default="safe", help="Execution tier (default: safe)")
+    p_rc.add_argument("--max-actions", type=int, default=50, help="Maximum actions per run")
+    p_rc.add_argument("--no-walk", action="store_true", help="Skip full filesystem walk (fast pass)")
+    p_rc.add_argument("--no-native", action="store_true", help="Disable C11 native engine")
     return parser
+
+
+# The guard runs every 15 minutes, and launchd starts none while one is still at work. On 24 Dec a survey of a busy Mac took over
+# half an hour, and in that time 3 GiB went and nothing was cleaned. Linux reads its disk within the minute.
+SURVEY_APART = sys.platform == "darwin"
+
+
+def survey_apart(args: argparse.Namespace, every_s: float = SNAPSHOT_EVERY_S) -> dict[str, Any]:
+    """Start the survey as a process of its own. One that is not due, or finds another at work, ends at once."""
+    command = [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "siso-disk"),
+               "guard", "--json", "--survey", str(every_s)]
+    for flag, value in (("--policy", args.policy), ("--db", args.db), ("--state-db", args.state_db)):
+        command += [flag, value] if value else []
+    try:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        return {"taken": False, "error": f"the survey did not start: {exc}"}
+    return {"taken": False, "apart": True}
+
+
+def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db: str, hints: list[str]) -> dict[str, Any]:
+    """One guard at a time. A second one sounds the alarm if it must and ends: on 24 Dec two waited for each other for two hours."""
+    profile = installed_profile()
+    floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
+    gib_bytes(floor)
+    store = LeaseStore(state_db)
+    lines = (int(floor * 1024**3), *alarm_lines(policy))
+    # Clean first. The survey reads the whole disk, and on a crowded machine that once took over half an hour.
+    # When free space falls under a line meanwhile, the survey stops and the guard starts over, so the alarm rings.
+    # While finished copies are left, removing them comes before the survey. Deleting one can take minutes.
+    surveys, gone, did, urgent, left = 0, [], {}, False, 0
+    if args.apply and is_urgent(policy, detect_engine("/").fs_health("/").df_free_bytes, lines[0]):
+        full_speed()
+        free = detect_engine("/").fs_health("/").df_free_bytes
+        if free < ALARM_LAST[0]:  # programs fail within minutes here, and the clean-up may first wait for another one
+            sound_alarm(policy, store, free, holders_in_words(db_path, policy, store))
+    with contextlib.ExitStack() as alone:
+        if args.apply:
+            try:
+                alone.enter_context(run_lock(os.path.join(os.path.dirname(state_db), "guard.lock"), wait=False))
+            except BlockingIOError:
+                free = detect_engine("/").fs_health("/").df_free_bytes
+                return {"free_bytes": free, "floor_bytes": lines[0], "below_floor": free < lines[0], "action": "another-guard-is-at-work"}
+        while True:
+            data = run_guard(
+                policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
+                index_db_path=db_path,
+            )
+            if args.apply:
+                left = detect_engine("/").fs_health("/").df_free_bytes
+                urgent = is_urgent(policy, left, lines[0])
+                data["alarm"] = sound_alarm(policy, store, left, holders_in_words(db_path, policy, store))
+            found = data.get("finished") or {}
+            now = found.get("removed", [])
+            gone += now
+            did.update({part: data[part] for part in ("first_aid", "finished", "saves", "autopilot", "cleared_tmp") if data.get(part)})
+            if args.apply and data.get("below_floor") and found.get("stopped") and now:
+                continue
+            # Below the alarm's line cleaning comes first, and a survey of some hours ago says enough.
+            rare = {"every_s": URGENT_SURVEY_S} if urgent else {"every_s": ROOMY_S} if is_roomy(policy, left, lines[0]) else {}
+            if args.apply and SURVEY_APART:
+                snapshot = survey_apart(args, **rare)
+                break
+            snapshot = refresh_snapshot(policy, db_path, lines=lines, **rare) if args.apply else {"taken": False}
+            surveys += 1
+            if surveys == 3 or not snapshot.get("space_fell"):
+                break
+        data.update(did)  # the last round often has nothing due: what the earlier ones did belongs in the report
+        if "finished" in did:
+            data["finished"]["removed"] = gone
+        if "autopilot" in did:
+            data["action"] = "escalated-autopilot"
+        if snapshot["taken"]:
+            data["big_folders"] = report_big_folders(db_path, policy, store)
+        data["snapshot"] = snapshot
+        if args.apply:
+            data["digest"] = send_digest(policy, store, *(  # beside the lease database, so a trial run never marks the machine's own list as told
+                os.path.join(os.path.dirname(store.db_path), name) for name in ("issues.jsonl", "autopilot-runs.jsonl")))
+        if snapshot.get("error"):
+            hints.append(f"No snapshot this time: {snapshot['error']}")
+        # An external scan owns the index, so the installer omits the built-in scan + heartbeat pair.
+        # Use the existing hourly guard even during cooldown.
+        if args.apply and profile == "mac-server" and external_scan(os.path.expanduser("~")):
+            try:
+                hb = build_heartbeat(policy, role=profile, floor_gb=floor, index_db_path=db_path)
+                data["heartbeat_ts"] = hb["ts"]
+            except (OSError, ValueError, sqlite3.Error):
+                data["heartbeat_error"] = "unavailable"
+                hints.append("Guard completed. Check local heartbeat storage and retry siso-disk heartbeat.")
+        if data.get("autopilot", {}).get("dedupe_deferred_for"):
+            hints.append("Dedupe deferred. Check siso-disk pressure before the next cycle.")
+    return data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1299,13 +1615,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 if args.apply and policy.policy_source == "builtin-default":
                     raise SafetyRefusal("refused scratch --apply without an explicit policy.json", 2)
-                with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
                     data = sweep_scratch(policy, store, apply=args.apply, max_entries=args.max_entries)
         elif args.command == "tmp":
             if args.apply and policy.policy_source == "builtin-default":
                 raise SafetyRefusal("refused tmp --apply without an explicit policy.json", 2)
             store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
                 browser_reap = reap_orphaned_headless_browsers(store=store, min_age_s=600, dry_run=not args.apply)
                 data = sweep_tmp(policy, store, apply=args.apply, pressure=args.pressure)
             if browser_reap["detected_count"] > 0:
@@ -1395,56 +1711,14 @@ def main(argv: list[str] | None = None) -> int:
                 file_issues=not args.no_issues,
                 git_garbage_age_hours=args.git_garbage_age_hours,
                 dedupe_budget_s=args.dedupe_budget,
+                floor_bytes=int(GUARD_FLOOR_GIB[installed_profile()] * 1024**3),
             )
+        elif args.command == "guard" and args.survey is not None:
+            data = {"snapshot": refresh_snapshot(policy, db_path, every_s=args.survey)}
+            if data["snapshot"]["taken"]:
+                data["big_folders"] = report_big_folders(db_path, policy, LeaseStore(state_db))
         elif args.command == "guard":
-            profile = installed_profile()
-            floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
-            gib_bytes(floor)
-            store = LeaseStore(state_db)
-            lines = (int(floor * 1024**3), *alarm_lines(policy))
-            # Clean first. The survey reads the whole disk, and on a crowded machine that once took over half an hour.
-            # When free space falls under a line meanwhile, the survey stops and the guard starts over, so the alarm rings.
-            # While finished copies are left, removing them comes before the survey. Deleting one can take minutes.
-            surveys, gone, did = 0, [], {}
-            while True:
-                data = run_guard(
-                    policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
-                    index_db_path=db_path,
-                )
-                if args.apply:
-                    left = detect_engine("/").fs_health("/").df_free_bytes
-                    data["alarm"] = sound_alarm(policy, store, left, holders_in_words(db_path, policy, store))
-                found = data.get("finished") or {}
-                now = found.get("removed", [])
-                gone += now
-                did.update({part: data[part] for part in ("finished", "autopilot", "cleared_tmp") if data.get(part)})
-                if args.apply and data.get("below_floor") and found.get("stopped") and now:
-                    continue
-                snapshot = refresh_snapshot(policy, db_path, lines=lines) if args.apply else {"taken": False}
-                surveys += 1
-                if surveys == 3 or not snapshot.get("space_fell"):
-                    break
-            data.update(did)  # the last round often has nothing due: what the earlier ones did belongs in the report
-            if "finished" in did:
-                data["finished"]["removed"] = gone
-            if "autopilot" in did:
-                data["action"] = "escalated-autopilot"
-            if snapshot["taken"]:
-                data["big_folders"] = report_big_folders(db_path, policy, store)
-            data["snapshot"] = snapshot
-            if snapshot.get("error"):
-                hints.append(f"No snapshot this time: {snapshot['error']}")
-            # An external scan owns the index, so the installer omits the built-in scan + heartbeat pair.
-            # Use the existing hourly guard even during cooldown.
-            if args.apply and profile == "mac-server" and external_scan(os.path.expanduser("~")):
-                try:
-                    hb = build_heartbeat(policy, role=profile, floor_gb=floor, index_db_path=db_path)
-                    data["heartbeat_ts"] = hb["ts"]
-                except (OSError, ValueError, sqlite3.Error):
-                    data["heartbeat_error"] = "unavailable"
-                    hints.append("Guard completed. Check local heartbeat storage and retry siso-disk heartbeat.")
-            if data.get("autopilot", {}).get("dedupe_deferred_for"):
-                hints.append("Dedupe deferred. Check siso-disk pressure before the next cycle.")
+            data = _cmd_guard(args, policy, db_path, state_db, hints)
         elif args.command == "unique":
             data = unique_usage(
                 args.roots, depth=args.depth, min_bytes=args.min_kib * 1024, budget_s=args.budget
@@ -1456,7 +1730,7 @@ def main(argv: list[str] | None = None) -> int:
             free_before = detect_engine("/").fs_health("/").df_free_bytes
             if args.apply and policy.policy_source == "builtin-default":
                 raise SafetyRefusal("refused dedupe --apply without an explicit policy.json", 2)
-            with run_lock(lock):
+            with (run_lock(lock) if args.apply else contextlib.nullcontext()):
                 if args.members:
                     data = dedupe_group(
                         args.members, policy, dep_dirs=tuple(args.dirs), apply=args.apply,
@@ -1465,9 +1739,24 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     data = dedupe_policy_groups(policy, apply=args.apply, budget_s=args.budget)
             data["free_delta_bytes"] = detect_engine("/").fs_health("/").df_free_bytes - free_before
+        elif args.command == "save":
+            data = save_unsaved(policy, LeaseStore(state_db), args.apply)
+            if not data["enabled"]:
+                hints.append("Set `saved_hours` under `finished_copies` in the policy to switch this on.")
+        elif args.command == "share":
+            if args.hook:
+                data = {"hook": share.hook(args.hook == "on")
+                        or "Git calls nothing after a checkout."}
+            else:
+                free_before = detect_engine("/").fs_health("/").df_free_bytes
+                data = (share.anywhere(policy, args.apply, args.budget) if args.anywhere else
+                        share.sweep(policy, LeaseStore(state_db), args.apply, only=args.paths, budget_s=args.budget))
+                data["free_delta_bytes"] = detect_engine("/").fs_health("/").df_free_bytes - free_before
+                if data.get("off"):
+                    hints.append(f"Set `share.{'folders' if args.anywhere else 'roots'}` in the policy to switch this on.")
         elif args.command == "finished":
             store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
                 data = sweep_finished(policy, store, args.apply)
             if not data["enabled"]:
                 hints.append("Set `finished_copies` in the policy to switch this on.")
@@ -1475,13 +1764,13 @@ def main(argv: list[str] | None = None) -> int:
             store = LeaseStore(state_db)
             if args.apply and policy.policy_source == "builtin-default":
                 raise SafetyRefusal("refused git-garbage --apply without an explicit policy.json", 2)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
                 data = prune_git_garbage(policy, store, min_age_hours=args.min_age_hours, dry_run=not args.apply)
                 data["packs"] = merge_small_packs(policy, store, dry_run=not args.apply)
                 data["thin"] = thin_clones(policy, store, dry_run=not args.apply)
         elif args.command == "compress":
             store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
                 data = compress_folders(policy, store, dry_run=not args.apply)
             if not policy.compress_folders:
                 hints.append("Name folders of installed programs in the policy's `compress_folders` to switch this on.")
@@ -1495,7 +1784,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 data = audit_duplicate_repos(policy)
         elif args.command == "optimize-audit":
-            data = optimize_audit(policy)
+            data = optimize_audit(policy, usage_folder=os.path.dirname(LeaseStore(state_db).db_path))
         elif args.command == "issue":
             if args.issue_cmd == "list":
                 data = {"issues": list_issues(status=args.status, scope=args.scope)}
@@ -1564,10 +1853,44 @@ def main(argv: list[str] | None = None) -> int:
                 if args.json or args.argv[:1] != ["--"]:
                     raise ValueError("run requires -- COMMAND and passes through command output without --json")
                 return run_budgeted(job, args.path, args.argv[1:], track_key=key if args.track else None, state_db=state_db)
-            data = capacity(job, args.path, args.replay)
+            data = capacity(job, args.path, args.replay, sample_cpu=not args.no_cpu)
             if data["decision"] != "ready":
                 code = 3
                 hints.append("Reduce concurrency or defer and recheck. Inspect pressure for RAM and processors, and blame for disk growth.")
+        elif args.command == "usage":
+            usage_folder = os.path.dirname(LeaseStore(state_db).db_path)
+            if args.take_burst:
+                row = usage.take_burst(usage_folder)
+                data = {"reading": row, "source": "burst"}
+                if args.json:
+                    print(dump_json_envelope(True, int((time.monotonic() - t0) * 1000), data, hints))
+                    return 0
+                print("burst sample recorded" if row else "burst baseline saved (second sample needed)")
+                return 0
+            data = usage.burst_summary(usage_folder, args.hours) if args.burst else usage.summary(usage_folder, args.hours)
+            data["jobs"] = data["jobs"][:args.limit]
+        elif args.command == "route":
+            store = LeaseStore(state_db)
+            fl = collect_fleet(policy, store=store, fleet_config_path=args.config)
+            data = router.route(
+                policy,
+                need=args.need,
+                fleet_config_path=args.config,
+                fleet_data=fl,
+                local_pressure=collect_pressure(),
+                ci_hold_path=args.ci_hold_file,
+                ci_command=args.ci_command,
+            )
+            if data["decision"] == "wait":
+                code = 3
+        elif args.command == "propose-policy":
+            usage_folder = os.path.dirname(LeaseStore(state_db).db_path)
+            idle_ram = usage.idle_ram_hogs(usage_folder)
+            data = propose.propose_policy(
+                policy,
+                issues=list_issues(status="all", scope="local"),
+                idle_ram_findings=idle_ram,
+            )
         elif args.command == "pressure":
             data = collect_pressure(deep=args.deep)
         elif args.command == "heartbeat":
@@ -1586,21 +1909,116 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(data, separators=(",", ":")))
                 return 0
         elif args.command == "fleet":
-            store = LeaseStore(state_db)
-            fl = collect_fleet(policy, store=store, fleet_config_path=args.config)
-            if args.notify_below:
-                hints += notify_low_disks(fl, args.notify_below, node_labels(args.config), default_notice_path(), time.time())
-            if args.html:
-                rendered = render_fleet_html(fl)
+            if args.patterns:
+                sources: list[str | tuple[str, str]] = []
+                if args.pattern_files:
+                    for item in args.pattern_files:
+                        if "=" in item and not item.startswith(("/", ".", "~")):
+                            node_lbl, path_str = item.split("=", 1)
+                            sources.append((node_lbl.strip(), os.path.expanduser(path_str.strip())))
+                        else:
+                            sources.append(os.path.expanduser(item))
+                else:
+                    state_home = os.environ.get("XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state"))
+                    local_ec = os.path.join(state_home, "siso-disk", "atlas", "edge-cases.jsonl")
+                    if os.path.isfile(local_ec):
+                        sources.append(("local", local_ec))
+                    fleet_dir = os.path.join(state_home, "siso-disk", "fleet-patterns")
+                    if os.path.isdir(fleet_dir):
+                        for fn in sorted(os.listdir(fleet_dir)):
+                            if fn.endswith(".jsonl"):
+                                sources.append((os.path.splitext(fn)[0], os.path.join(fleet_dir, fn)))
+                data = rollup_fleet_patterns(sources)
                 if args.out:
                     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
                     with open(args.out, "w", encoding="utf-8") as fh:
-                        fh.write(rendered)
-                    data = {"written": os.path.abspath(args.out), "online_count": fl["online_count"], "node_count": fl["node_count"]}
-                else:
-                    data = {"html": rendered, "online_count": fl["online_count"], "node_count": fl["node_count"]}
+                        json.dump(data, fh, indent=2, sort_keys=True)
             else:
-                data = fl
+                store = LeaseStore(state_db)
+                fl = collect_fleet(policy, store=store, fleet_config_path=args.config)
+                if args.notify_below:
+                    hints += notify_low_disks(fl, args.notify_below, node_labels(args.config), default_notice_path(), time.time())
+                if args.html:
+                    rendered = render_fleet_html(fl)
+                    if args.out:
+                        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+                        with open(args.out, "w", encoding="utf-8") as fh:
+                            fh.write(rendered)
+                        data = {"written": os.path.abspath(args.out), "online_count": fl["online_count"], "node_count": fl["node_count"]}
+                    else:
+                        data = {"html": rendered, "online_count": fl["online_count"], "node_count": fl["node_count"]}
+                else:
+                    data = fl
+        elif args.command == "fast-audit":
+            res = native_fast.native_fast_audit(extra_roots=args.roots)
+            if res is None:
+                raise FsOpError("native C11 engine unavailable (no C compiler or build failed)", 2)
+            data = res
+        elif args.command == "atlas":
+            store = LeaseStore(state_db)
+            data = atlas_mod.generate_atlas(
+                policy,
+                store=store,
+                use_native=not args.no_native,
+                write_files=not args.no_write,
+                out_dir=args.out_dir,
+                include_walk=not args.no_walk,
+                walk_root=args.walk_root,
+            )
+            if args.brief:
+                cd = core_reset.compute_core_diff(policy, atlas=data, store=store)
+                data["brief"] = atlas_mod.format_brief(data, cd)
+        elif args.command == "brief":
+            store = LeaseStore(state_db)
+            atl = atlas_mod.generate_atlas(
+                policy,
+                store=store,
+                use_native=not args.no_native,
+                write_files=not args.no_write,
+                out_dir=args.out_dir,
+                include_walk=not args.no_walk,
+                walk_root=args.walk_root,
+            )
+            cd = core_reset.compute_core_diff(policy, atlas=atl, store=store)
+            brief_text = atlas_mod.format_brief(atl, cd)
+            data = {
+                "schema": "disk-os.brief.v4",
+                "role": atl.get("role"),
+                "local_only": atl.get("local_only", False),
+                "brief": brief_text,
+                "word_count": len(brief_text.split()),
+                "files": atl.get("files"),
+            }
+        elif args.command == "core-diff":
+            store = LeaseStore(state_db)
+            atl = atlas_mod.generate_atlas(
+                policy,
+                store=store,
+                use_native=not args.no_native,
+                write_files=False,
+                include_walk=not args.no_walk,
+            )
+            data = core_reset.compute_core_diff(policy, atlas=atl, store=store)
+        elif args.command == "reset-to-core":
+            if args.apply and policy.policy_source == "builtin-default":
+                raise SafetyRefusal("refused reset-to-core --apply without an explicit policy.json", 2)
+            store = LeaseStore(state_db)
+            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
+                atl = atlas_mod.generate_atlas(
+                    policy,
+                    store=store,
+                    use_native=not args.no_native,
+                    write_files=False,
+                    include_walk=not args.no_walk,
+                )
+                data = core_reset.reset_to_core(
+                    policy,
+                    store=store,
+                    apply=args.apply,
+                    tier=args.tier,
+                    max_actions=args.max_actions,
+                    atlas=atl,
+                )
         else:
             return 2
         if measured and measures[args.command] in data:

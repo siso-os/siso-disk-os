@@ -172,7 +172,7 @@ const FOLDED = { y: 0.3, w: 0.2, h: 0.1, d: 0.2 };
 
 export const play = {
   size: [12.4, 3.6, 5.4],
-  camera: (aspect, wide) => (aspect < 1.2 ? { yaw: 0.5, pitch: 0.5, zoom: 1.16, y: 0.06, size: [8.4, 3.6, 8] } : { yaw: 0.28, pitch: 0.36, zoom: wide < 1000 ? 1.12 : 1.4, y: 0.05 }),
+  camera: (aspect, wide) => (aspect < 1.2 ? { yaw: 0.5, pitch: 0.5, zoom: 1.16, y: 0.06, size: [8.4, 3.6, 8] } : { yaw: 0.28, pitch: 0.36, zoom: wide < 1000 ? 1.12 : 1.22, y: 0.05 }),
   start(s) {
     const say = s.say(), narrow = document.documentElement.clientWidth < 700;
     const spots = ASKED.map(([name], i) => {

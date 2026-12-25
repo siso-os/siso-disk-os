@@ -222,7 +222,8 @@ class PlainWalk(Folder):
         os.utime(f"{self.top}/a/file", (4000, 3000))
         os.utime(one, (2000, 1000))
         sizes, unread = sight.walk_plainly(self.top, depth=2)
-        self.assertEqual(sum(row[0] for row in sizes.values()), 3 * MIB)
+        link = os.lstat(f"{self.top}/a/everything").st_blocks * 512  # Btrfs gives a symlink a block of its own, others none
+        self.assertEqual(sum(row[0] for row in sizes.values()), 3 * MIB + link)
         self.assertEqual((sorted(path[len(self.top):] for path in sizes), unread), (["", "/a", "/a/b"], []))
         named, _ = sight.walk_plainly(self.top, named=[f"{self.top}/a/b/c/d"], depth=2)
         self.assertEqual(named[f"{self.top}/a/b/c/d"][1:], [1, 1000, 2000])
@@ -409,6 +410,39 @@ class Snapshots(Folder):
 
 
 class Guard(Folder):
+    def setUp(self) -> None:
+        super().setUp()
+        here = mock.patch.object(cli, "SURVEY_APART", False)
+        here.start()
+        self.addCleanup(here.stop)
+
+    def test_on_a_mac_cleaning_never_waits_for_the_survey(self) -> None:
+        # 24 December: the guard surveyed for over half an hour on a busy disk. launchd started no other, and 3 GiB went meanwhile.
+        args = ["guard", "--db", f"{self.top}/i.sqlite", "--state-db", f"{self.top}/s.sqlite", "--json"]
+        started, real = [], subprocess.Popen
+
+        def start(command: list, *more: object, **how: object) -> object:  # a Mac's guard runs other commands too
+            if "--survey" not in command:
+                return real(command, *more, **how)
+            started.append((command, how))
+            return mock.Mock()
+
+        with mock.patch.object(cli, "SURVEY_APART", True), mock.patch.object(cli.subprocess, "Popen", side_effect=start), \
+             mock.patch.object(cli, "refresh_snapshot", return_value={"taken": True}) as took, \
+             mock.patch.object(cli, "report_big_folders", return_value=[]) as told, mock.patch.object(cli, "sound_alarm", return_value=None), \
+             mock.patch.object(cli, "run_guard", return_value={"free_bytes": 1, "floor_bytes": 1}) as cleaned, \
+             mock.patch.object(cli, "external_scan", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(started, [], "a preview starts nothing")
+            self.assertEqual(cli.main([*args, "--apply"]), 0)
+            self.assertEqual((cleaned.call_count, took.called, len(started)), (2, False, 1))
+            command, how = started[0]
+            self.assertTrue(how["start_new_session"], "it outlives the guard")
+            self.assertTrue(os.access(command[1], os.X_OK))
+            self.assertEqual(cli.main(command[2:]), 0)
+            self.assertEqual((cleaned.call_count, took.call_count, told.call_count, len(started)), (2, 1, 1, 1), "the survey only surveys")
+            self.assertEqual(took.call_args.args[1], f"{self.top}/i.sqlite")
+
     def test_these_tests_do_not_use_the_settings_of_the_machine_they_run_on(self) -> None:
         self.assertEqual(Policy.load().policy_source, "builtin-default")
 
@@ -433,7 +467,7 @@ class Guard(Folder):
                  mock.patch.object(cli, "external_scan", return_value=False), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(args), 0)
             self.assertEqual((cleaned.call_count, took.call_count), (times, times))
-            self.assertEqual(took.call_args.kwargs["lines"], tuple(gib * GIB for gib in (30, 25, 20, 15, 10, 5)))
+            self.assertEqual(took.call_args.kwargs["lines"], tuple(gib * GIB for gib in (30, 25, 20, 15, 10, 5, 2, 1)))
 
     def test_on_a_short_disk_it_removes_every_finished_copy_before_it_surveys(self) -> None:
         args = ["guard", "--db", f"{self.top}/i.sqlite", "--state-db", f"{self.top}/s.sqlite", "--json", "--floor", "30"]

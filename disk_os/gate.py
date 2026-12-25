@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import os
 import select
+import shutil
 import signal
 import sys
 import time
@@ -32,6 +33,7 @@ HANGS = 60.0  # A watcher that gets no answer for so long ends, and its claim wi
 SHARE = 2  # Jobs may together claim this many times the processors there are. At 1 they waited longer than they gained.
 ROOM = 4  # GiB that jobs may claim together on a Mac that says memory is short. One with a virtual machine says so most of
 # the day, and one job at a time made that day half as long again as no gate at all.
+FULL = 5 * 1024**3  # Below this much free space each heavy job is told so, or below the policy's alarm where that is higher.
 SHORT_OF_MEMORY = {"ram-budget", "ram-floor", "memory-low", "memory-pressure", "active-claims"}
 
 
@@ -83,6 +85,14 @@ def first(turn: int) -> bool:
     except BlockingIOError:
         return False
     return True
+
+
+def say_when_full(path: str, elsewhere: str, alarm_gib: float = 0.0) -> None:
+    """The job starts all the same. An agent reads this line and can take the next one elsewhere."""
+    free = shutil.disk_usage(path).free
+    if free < max(FULL, alarm_gib * 1024**3):
+        print(f"siso-disk: only {free / 1024**3:.1f} GiB free on this machine. Run the next build or test on another one"
+              f"{': ' + elsewhere if elsewhere else ''}. Delete what this job leaves behind", file=sys.stderr)
 
 
 def wait(job: Workload, path: str, ended, longest: float, cores: float) -> int | None:
@@ -154,6 +164,7 @@ def main(argv: list[str]) -> int:
             name = hashlib.sha256(sys.stdin.buffer.read(65536)).hexdigest()[:16]
         path = os.path.realpath(args.path)
         policy = Policy.load(args.policy)
+        say_when_full(path, policy.elsewhere, float(policy.alarm.get("below_gib", 0)))
         key = telemetry.workload_key(policy.tenant, "wait", path, name)
         cores, ram, usual = telemetry.recent(key, args.state_db)
         job = Workload(1, gib_bytes(args.disk_gib), gib_bytes(ram / 1024 if ram else args.ram_gib), gib_bytes(args.floor),

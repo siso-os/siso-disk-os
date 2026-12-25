@@ -39,6 +39,8 @@ _HELPER_CACHE: str | None = None
 # Told of more changes than it can pass on, macOS drops the notices and every service that follows files looks at
 # everything again. So a delete stays under this many entries a second.
 DELETES_A_SECOND = 1000
+COMPILE_TIMEOUT_S = 30.0
+HELPER_TIMEOUT_S = 120.0
 
 
 def _source_path() -> str:
@@ -76,11 +78,19 @@ def ensure_fs_helper() -> str:
         raise FsOpError("no C compiler available to compile siso_fs_helper", 2)
 
     tmp_out = f"{target}.{os.getpid()}.tmp"
-    proc = subprocess.run(
-        [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-std=c11", src, "-o", tmp_out],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-std=c11", src, "-o", tmp_out],
+            capture_output=True,
+            text=True,
+            timeout=COMPILE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.unlink(tmp_out)
+        except OSError:
+            pass
+        raise FsOpError(f"timed out compiling siso_fs_helper after {exc.timeout}s", 2) from exc
     if proc.returncode != 0:
         try:
             os.unlink(tmp_out)
@@ -93,9 +103,19 @@ def ensure_fs_helper() -> str:
     return target
 
 
-def _run_helper(args: list[str]) -> dict[str, Any]:
+def _run_helper(args: list[str], timeout: float | None = None) -> dict[str, Any]:
     helper = ensure_fs_helper()
-    proc = subprocess.run([helper, *args], capture_output=True, text=True)
+    effective_timeout = HELPER_TIMEOUT_S if timeout is None else timeout
+    try:
+        proc = subprocess.run(
+            [helper, *args],
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        op = args[0] if args else "helper"
+        raise FsOpError(f"helper {op} timed out after {effective_timeout}s", 124) from exc
     if proc.returncode != 0:
         raise FsOpError(proc.stderr.strip() or f"helper exited {proc.returncode}", proc.returncode)
     return json.loads(proc.stdout)

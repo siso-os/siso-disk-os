@@ -408,6 +408,14 @@ def _run_metrics(path: str, now: int) -> tuple[float, float | None, float | None
     )
 
 
+def normalize_node_id(node_id: str, default: str = "n0") -> str:
+    """Normalize an opaque node identifier consistently across heartbeat, fetch, and label lookup."""
+    clean = re.sub(r"[^a-z0-9_-]", "", str(node_id).lower())[:16] or default
+    if not clean[0].isalnum():
+        clean = "n" + clean[:15]
+    return clean
+
+
 def build_heartbeat(
     policy: Policy,
     store: LeaseStore | None = None,
@@ -423,9 +431,7 @@ def build_heartbeat(
     strict_numeric: bool = False,
 ) -> dict[str, Any]:
     """Build and strictly validate a <=1 KB sanitized heartbeat (zero paths, secrets, or tenant names)."""
-    clean_node = re.sub(r"[^a-z0-9_-]", "", node_id.lower())[:16] or "n0"
-    if not clean_node[0].isalnum():
-        clean_node = "n" + clean_node[:15]
+    clean_node = normalize_node_id(node_id, default="n0")
 
     pr = collect_pressure(deep=False, deadline_s=1.8)
     sys_os = pr["os"] if pr["os"] in ALLOWED_OS else "unknown"
@@ -556,7 +562,7 @@ def _publish(hb: dict, hb_path: str, save: bool) -> dict:
 
 
 def _fetch_remote_heartbeat(entry: dict[str, Any]) -> dict[str, Any]:
-    node_id = str(entry.get("id", "remote"))
+    node_id = str(entry.get("id", "remote")).lower()
     if not OPAQUE_ID_RE.fullmatch(node_id):
         return {"node": node_id[:16], "status": "invalid-node-id", "heartbeat": None}
     ssh_target = entry.get("ssh")
@@ -605,6 +611,43 @@ def _fetch_remote_heartbeat(entry: dict[str, Any]) -> dict[str, Any]:
         return {"node": node_id, "status": f"error:{type(exc).__name__}", "heartbeat": None}
 
 
+def _valid_canonical_id(entry: dict[str, Any]) -> str | None:
+    cid = entry.get("canonical_id")
+    if isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid):
+        return cid
+    return None
+
+
+def display_node_id(item: dict[str, Any]) -> str:
+    """Return validated canonical fleet ID if present, else opaque node ID."""
+    cid = _valid_canonical_id(item)
+    if cid:
+        return cid
+    return str(item.get("node", "unknown"))
+
+
+def burn_text(burn: dict[str, Any]) -> str:
+    """Format burn rate honestly so sharp 24h spikes are never hidden behind the 7d median."""
+    raw_7d = burn.get("gbpd_7d") if isinstance(burn, dict) else None
+    raw_24h = burn.get("gbpd_24h") if isinstance(burn, dict) else None
+    raw_ttf = burn.get("days_to_floor") if isinstance(burn, dict) else None
+    b7 = float(raw_7d) if _is_finite_num(raw_7d) else -1.0
+    b24 = float(raw_24h) if _is_finite_num(raw_24h) else -1.0
+    ttf = float(raw_ttf) if _is_finite_num(raw_ttf) else -1.0
+    if b7 < 0 or ttf < 0:
+        return f"24h={b24:.2f}G/d" if b24 >= 0 else "learning"
+    if b24 >= 0 and abs(b24 - b7) >= 1.0 and abs(b24 - b7) / max(b7, 0.1) >= 0.25:
+        return f"{b24:.2f}G/d (24h) | {b7:.2f}G/d (7d)"
+    return f"{b7:.2f}G/d"
+
+
+def _attach_canonical_id(item: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    cid = _valid_canonical_id(cfg)
+    if cid:
+        item["canonical_id"] = cid
+    return item
+
+
 def collect_fleet(
     policy: Policy,
     store: LeaseStore | None = None,
@@ -629,9 +672,13 @@ def collect_fleet(
     results: list[dict[str, Any]] = []
     remote_cfgs: list[dict[str, Any]] = []
     for n in nodes_cfg:
+        nid = str(n.get("id", "n?"))
+        safe_nid = nid if OPAQUE_ID_RE.fullmatch(nid) else "n?"
         if n.get("enrolled") is False:
-            nid = str(n.get("id", "n?"))
-            results.append({"node": nid if OPAQUE_ID_RE.fullmatch(nid) else "n?", "status": "not-enrolled", "heartbeat": None})
+            results.append(_attach_canonical_id({"node": safe_nid, "status": "not-enrolled", "heartbeat": None}, n))
+            continue
+        if n.get("profile") == LOCAL_ONLY and n.get("ssh"):
+            results.append(_attach_canonical_id({"node": safe_nid, "status": "local-only", "heartbeat": None}, n))
             continue
         if not n.get("ssh"):
             hb = build_heartbeat(
@@ -641,7 +688,7 @@ def collect_fleet(
                 role=str(n.get("profile") or installed_profile()),
                 floor_gb=float(n["floor_gb"]) if n.get("floor_gb") is not None else None,
             )
-            results.append({"node": hb.get("node", str(n.get("id", "n0"))), "status": "ok", "heartbeat": hb})
+            results.append(_attach_canonical_id({"node": hb.get("node", str(n.get("id", "n0"))), "status": "ok", "heartbeat": hb}, n))
         else:
             remote_cfgs.append(n)
 
@@ -652,24 +699,25 @@ def collect_fleet(
         for fut, cfg in futs.items():
             if fut in done:
                 try:
-                    results.append(fut.result(timeout=0))
+                    results.append(_attach_canonical_id(fut.result(timeout=0), cfg))
                 except Exception as exc:
-                    results.append({"node": str(cfg.get("id", "remote")), "status": f"error:{exc}", "heartbeat": None})
+                    results.append(_attach_canonical_id({"node": str(cfg.get("id", "remote")), "status": f"error:{exc}", "heartbeat": None}, cfg))
             else:
                 fut.cancel()
-                results.append({"node": str(cfg.get("id", "remote")), "status": "timeout", "heartbeat": None})
+                results.append(_attach_canonical_id({"node": str(cfg.get("id", "remote")), "status": "timeout", "heartbeat": None}, cfg))
         pool.shutdown(wait=False, cancel_futures=True)
 
     # Put critical pressure ahead of long runway, even if the disk itself is healthy.
     def _sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
         hb = item.get("heartbeat")
         if not hb:
-            return (4 if item.get("status") == "not-enrolled" else 0, -1.0, str(item.get("node", "")))
+            return (4 if item.get("status") in ("not-enrolled", "local-only") else 0, -1.0, display_node_id(item))
         if hb.get("v") == 2:
-            return (1 if hb["state"] >= 3 else 2 if hb["state"] else 3, 999., str(item["node"]))
+            stale_v2 = time.time() - hb["ts"] > 7200
+            return (1 if hb["state"] >= 3 else 2 if (hb["state"] or stale_v2) else 3, 999., display_node_id(item))
         ttf = float(hb["burn"]["days_to_floor"])
         rank = {"crit": 1, "warn": 2}.get(_next_action_for_hb(hb)[1], 3)
-        return (rank, 999.0 if ttf < 0 else ttf, str(hb["node"]))
+        return (rank, 999.0 if ttf < 0 else ttf, display_node_id(item))
 
     results.sort(key=_sort_key)
     return {
@@ -677,6 +725,7 @@ def collect_fleet(
         "node_count": len(results),
         "online_count": sum(1 for r in results if r.get("status") == "ok"),
         "not_enrolled_count": sum(1 for r in results if r.get("status") == "not-enrolled"),
+        "local_only_count": sum(1 for r in results if r.get("status") == "local-only"),
         "nodes": results,
     }
 
@@ -689,7 +738,16 @@ def node_labels(config_path: str | None = None) -> dict[str, str]:
     """Names from this machine's own roster. They never enter a heartbeat."""
     try:
         with open(config_path or default_fleet_config_path(), "r", encoding="utf-8") as fh:
-            return {str(n["id"]): str(n.get("label") or n["id"]) for n in json.load(fh)["nodes"]}
+            out: dict[str, str] = {}
+            for n in json.load(fh)["nodes"]:
+                raw_id = str(n["id"])
+                label = str(n.get("label") or raw_id)
+                out[raw_id] = label
+                out[normalize_node_id(raw_id, default=raw_id.lower()[:16] or "n0")] = label
+                cid = _valid_canonical_id(n)
+                if cid:
+                    out[cid] = label
+            return out
     except (OSError, ValueError, KeyError, TypeError):
         return {}
 
@@ -770,27 +828,58 @@ def _memory_alert(hb: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+def _resource_note(hb: dict[str, Any]) -> str:
+    notes: list[str] = []
+    mem = hb.get("mem") if isinstance(hb.get("mem"), dict) else {}
+    swap = mem.get("swap_gb")
+    avail = mem.get("avail_pct")
+    psi = mem.get("psi10")
+    if _is_finite_num(swap) and float(swap) >= 6.0:
+        notes.append(f"{float(swap):.1f} GiB swap")
+    if _is_finite_num(avail) and float(avail) < 15.0:
+        notes.append(f"{float(avail):.0f}% RAM free")
+    if _is_finite_num(psi) and float(psi) >= 10.0:
+        notes.append(f"PSI {float(psi):.0f}%")
+    cpu = hb.get("cpu")
+    if isinstance(cpu, dict):
+        idle = cpu.get("cores_idle")
+        total = cpu.get("cores_total")
+        if _is_finite_num(idle) and _is_finite_num(total) and float(total) > 0:
+            idle_pct = (float(idle) / float(total)) * 100.0
+            if idle_pct < 15.0:
+                notes.append(f"CPU {idle_pct:.0f}% idle")
+    return f" [pressure: {', '.join(notes)}]" if notes else ""
+
+
 def _next_action_for_hb(hb: dict[str, Any]) -> tuple[str, str]:
     """Compute the single highest-value next action for a fleet node."""
+    stale_s = time.time() - float(hb["ts"]) if _is_finite_num(hb.get("ts")) else 0.0
+    is_stale = stale_s > 7200
+    stale_h = max(0, int(stale_s) // 3600)
+    stale_note = f" (stale heartbeat, {stale_h}h old)" if is_stale else ""
+    res_note = _resource_note(hb)
+
     if float(hb["disk"]["free_gb"]) < float(hb["disk"]["floor_gb"]):
-        return ("siso-disk pressure (below floor). Review growth with siso-disk blame", "crit")
+        return (f"siso-disk pressure (below floor). Review growth with siso-disk blame{res_note}{stale_note}", "crit")
     alert = _memory_alert(hb)
     if alert:
-        return alert
-    if time.time() - hb["ts"] > 7200:
-        return ("Refresh the stale heartbeat with siso-disk heartbeat", "warn")
+        return (f"{alert[0]}{stale_note}", alert[1])
+    if is_stale:
+        return (f"STALE heartbeat ({stale_h}h old): refresh with siso-disk heartbeat{res_note}", "warn")
     if _scan_stale(hb):
-        return ("Scans stopped: run siso-disk doctor on this node and check its timers", "warn")
+        return (f"Scans stopped: run siso-disk doctor on this node and check its timers{res_note}", "warn")
     if hb["disk"].get("state") in ("hold", "emergency"):
-        return ("Disk hold active until the recovery threshold is reached", "crit")
+        return (f"Disk hold active until the recovery threshold is reached{res_note}", "crit")
     if hb["disk"].get("state") in ("watch", "constrained") or float(hb["disk"]["free_gb"]) < float(hb["disk"]["floor_gb"]) * 1.4:
-        return (f"siso-disk blame (within 40% of the {float(hb['disk']['floor_gb']):.0f} GiB floor)", "warn")
+        return (f"siso-disk blame (within 40% of the {float(hb['disk']['floor_gb']):.0f} GiB floor){res_note}", "warn")
     if 0 <= float(hb["burn"]["days_to_floor"]) < 7.0:
-        return (f"siso-disk blame (floor in {float(hb['burn']['days_to_floor']):.1f} days)", "warn")
-    if float(hb["mem"]["swap_gb"]) >= 6.0:
+        return (f"siso-disk blame (floor in {float(hb['burn']['days_to_floor']):.1f} days){res_note}", "warn")
+    if hb["mem"]["swap_gb"] is not None and float(hb["mem"]["swap_gb"]) >= 6.0:
         return (f"siso-disk pressure ({hb['mem']['swap_gb']:.1f} GiB swap on disk)", "warn")
     if float(hb["vm"]["reclaim_est_gb"]) >= 4.0:
-        return ("siso-disk pressure (check the VM allocation estimate)", "warn")
+        return (f"siso-disk pressure (check the VM allocation estimate){res_note}", "warn")
+    if res_note:
+        return (f"siso-disk pressure{res_note}", "warn")
     if hb["ap"]["p1"] > 0:
         return ("siso-disk issue list --status open", "warn")
     if hb["role"] == "linux-vps":
@@ -812,7 +901,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
     rows_html: list[str] = []
 
     for item in fleet_data.get("nodes", []):
-        node_label = html.escape(str(item.get("node", "unknown")))
+        node_label = html.escape(display_node_id(item))
         status = html.escape(str(item.get("status", "unknown")))
         hb = item.get("heartbeat")
         if item.get("status") == "not-enrolled" and not hb:
@@ -825,9 +914,28 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
 </div>"""
             )
             continue
+        if item.get("status") == "local-only" and not hb:
+            rows_html.append(
+                f"""<div class="node-card">
+  <div class="row-top">
+    <div><span class="node-id">{node_label}</span> <span class="badge badge-muted">LOCAL-ONLY</span></div>
+    <div class="mono muted">Local-only profile; never SSH-probed</div>
+  </div>
+</div>"""
+            )
+            continue
         if validate_numeric_heartbeat(hb)[0]:
-            rows_html.append(f'<div class="node-card">{node_label} · {STATES[hb["state"]]} · '
-                             f'{hb["free_mib"]} MiB free · RAM available {hb["ram_pct"]}%</div>')
+            v2_age_s = max(0, now - int(hb["ts"]))
+            stale_badge = (
+                f' <span class="badge badge-crit">STALE HB ({v2_age_s // 3600}h)</span>'
+                if v2_age_s > 7200
+                else ""
+            )
+            state_txt = html.escape(STATES[hb["state"]])
+            rows_html.append(
+                f'<div class="node-card">{node_label} · {state_txt}{stale_badge} · '
+                f'{hb["free_mib"]} MiB free · RAM available {hb["ram_pct"]}%</div>'
+            )
             continue
         if not hb or not validate_heartbeat(hb)[0]:
             err_tag = status if not hb else "invalid-heartbeat"
@@ -894,7 +1002,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
                 stale_badges.append(f'<span class="badge badge-muted">NEWER v{html.escape(nv)}</span>')
             if age_s > 7200:
                 stale_badges.append(f'<span class="badge badge-crit">STALE HB ({age_s // 3600}h)</span>')
-            if last_ok_h > 26.0:
+            if hb["role"] != "linux-vps" and last_ok_h > 26.0:
                 stale_badges.append(f'<span class="badge badge-warn">AUTOPILOT {last_ok_h:.0f}h AGO</span>')
             if hb["role"] == "linux-vps":
                 stale_badges.append('<span class="badge badge-muted">OBSERVE-ONLY</span>')
@@ -924,6 +1032,14 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
             db_gb = hb["db"]["largest_gb"]
             db_str = "max DB unknown" if db_gb is None else f"max DB {float(db_gb):.1f} GiB"
 
+            btxt = burn_text(hb["burn"])
+            if btxt == "learning":
+                burn_display = "learning (needs 6 usable samples over 12 h)"
+            elif btxt.startswith("24h="):
+                burn_display = f"{html.escape(btxt)} (7d learning)"
+            else:
+                burn_display = html.escape(btxt)
+
             rows_html.append(
                 f"""<div class="node-card">
   <div class="row-top">
@@ -943,7 +1059,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
   <div class="metrics-grid mono">
     <div><span class="muted">Structural estimate:</span> {struct_gb:.1f}G <span class="muted">(VM {vm_rec:.1f}G)</span></div>
     <div><span class="muted">RAM:</span> {ram_str} &middot; disk swap {swap_txt}</div>
-    <div><span class="muted">Burn 7d:</span> {"learning (needs 6 usable samples over 12 h)" if learning else f"{gbpd:.2f} GiB/d"}</div>
+    <div><span class="muted">Burn:</span> {burn_display}</div>
     <div><span class="muted">Worktrees:</span> {wt_str}</div>
     <div><span class="muted">SQLite:</span> {db_str}</div>
     <div><span class="muted">Autopilot:</span> {ap_str}</div>
@@ -959,7 +1075,12 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
 
     online = int(fleet_data.get("online_count", 0))
     not_enrolled = int(fleet_data.get("not_enrolled_count", 0))
-    total_n = int(fleet_data.get("node_count", 0)) - not_enrolled
+    local_only = int(fleet_data.get("local_only_count", 0))
+    total_n = int(fleet_data.get("node_count", 0)) - not_enrolled - local_only
+    extra_status = (
+        (f" &middot; {not_enrolled} not enrolled" if not_enrolled else "")
+        + (f" &middot; {local_only} local-only" if local_only else "")
+    )
     body_rows = "\n".join(rows_html) if rows_html else '<div class="node-card muted">No fleet nodes configured.</div>'
 
     # Strictly obeys T3 html_render rules: no background/border/padding on html/body/outer container;
@@ -994,7 +1115,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
 <body>
 <div class="fleet-wrap">
   <div class="summary-strip">
-    <div><strong>SISO Disk OS v{html.escape(VERSION)}</strong> &middot; Fleet Telemetry ({online}/{total_n} online{f" &middot; {not_enrolled} not enrolled" if not_enrolled else ""})</div>
+    <div><strong>SISO Disk OS v{html.escape(VERSION)}</strong> &middot; Fleet Telemetry ({online}/{total_n} online{extra_status})</div>
     <div class="mono muted">Solid bar = free space &middot; Blue extension = estimated transient usage</div>
   </div>
   {body_rows}

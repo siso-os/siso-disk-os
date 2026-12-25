@@ -31,7 +31,7 @@ from disk_os.btrfs import detect_engine
 from disk_os.house import HOUSE
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
-from disk_os.scanner import discover_live_proc_paths
+from disk_os.scanner import ProbeError, discover_live_proc_paths
 
 GIT_GARBAGE_PREFIXES = ("tmp_pack_", "tmp_idx_", "tmp_rev_", "tmp_mtimes_", "tmp_obj_")
 # `git repack` writes into `objects/pack/.tmp-<pid>-pack-<hash>.{pack,idx,rev,...}` and renames at the end. It only
@@ -122,18 +122,31 @@ def discover_git_dirs(roots: tuple[str, ...], max_depth: int = 5) -> list[str]:
     return sorted(set(found))
 
 
-def _file_is_open(path: str, live: set[str] | None) -> bool:
-    """True when any process holds `path` open (fail closed: True when we cannot tell)."""
-    if os.path.isdir("/proc"):
-        return live is None or os.path.realpath(path) in live
+def _snapshot_open_paths_darwin(timeout_s: float = 30.0) -> set[str] | None:
+    """Single lsof open-file snapshot on macOS/BSD. Returns None on any error/timeout/empty output (fail closed)."""
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     try:
-        r = subprocess.run([lsof, "-t", "--", path], capture_output=True, text=True, timeout=10.0)
+        r = subprocess.run(
+            [lsof, "-nP", "-u", str(os.getuid()), "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
     except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    paths = {line[1:] for line in r.stdout.splitlines() if line.startswith("n/")}
+    return paths if paths else None
+
+
+def _file_is_open(path: str, live: set[str] | None) -> bool:
+    """True when any process holds `path` open (fail closed: True when snapshot is unavailable)."""
+    if live is None:
         return True
-    if r.returncode == 0 and r.stdout.strip():
+    if path in live:
         return True
-    return r.returncode not in (0, 1)
+    return os.path.realpath(path) in live
 
 
 def _git_garbage_in(git_dir: str, cutoff: float, my_uid: int) -> list[tuple[str, str, os.stat_result]]:
@@ -175,29 +188,45 @@ def prune_git_garbage(
     store: LeaseStore | None,
     min_age_hours: float = 24.0,
     dry_run: bool = True,
+    live_paths: set[str] | None = None,
 ) -> dict[str, Any]:
     """Remove git's own abandoned temp files (older than `min_age_hours`, open by no process) under declared roots."""
     cutoff = time.time() - min_age_hours * 3600.0
     my_uid = os.getuid()
-    live = discover_live_proc_paths() if os.path.isdir("/proc") else None
     removed: list[dict[str, Any]] = []
     held: list[dict[str, str]] = []
     reclaimed = 0
     l0_ok = {os.path.realpath(p) for p in policy.git_garbage_l0_ok}
+    pending: list[tuple[str, list[tuple[str, str, os.stat_result]]]] = []
     for git_dir in discover_git_dirs(policy.git_garbage_roots):
+        items = _git_garbage_in(git_dir, cutoff, my_uid)
+        if not items:
+            continue
         repo = os.path.realpath(_repo_root(git_dir))
         level, why = policy.classify(repo)
         if level == "L0" and repo not in l0_ok:
             # INV-01: an L0 repo is never touched unless the policy names it in git_garbage_l0_ok.
-            if _git_garbage_in(git_dir, cutoff, my_uid):
-                held.append({"path": git_dir, "reason": f"L0-repo:{why} (opt in via git_garbage_l0_ok)"})
+            held.append({"path": git_dir, "reason": f"L0-repo:{why} (opt in via git_garbage_l0_ok)"})
             continue
+        pending.append((git_dir, items))
+
+    live: set[str] | None = live_paths
+    if pending and live is None:
+        if os.path.isdir("/proc"):
+            try:
+                live = discover_live_proc_paths()
+            except ProbeError:
+                live = None
+        else:
+            live = _snapshot_open_paths_darwin()
+
+    for git_dir, items in pending:
         repo_bytes = 0
         repo_files: list[str] = []
-        for d, name, st in _git_garbage_in(git_dir, cutoff, my_uid):
+        for d, name, st in items:
             path = os.path.join(d, name)
             if _file_is_open(path, live):
-                held.append({"path": path, "reason": "open-by-process"})
+                held.append({"path": path, "reason": "open-probe-failed" if live is None else "open-by-process"})
                 continue
             if not dry_run:
                 try:
@@ -531,6 +560,79 @@ def reap_orphaned_headless_browsers(
         "rss_bytes": total_rss,
         "orphans": orphans[:25],
     }
+
+
+_GIT_CACHE_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".schema")
+
+
+def _is_clean_readonly_git_cache(path: str) -> bool:
+    """Fail-closed proof that a git cache dir has no dirty state, unpushed commits, or top-level secrets/DBs."""
+    if not path or os.path.islink(path) or not os.path.isdir(path):
+        return False
+    if not os.path.exists(os.path.join(path, ".git")):
+        return False
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                low = entry.name.lower()
+                if low.startswith(".env") and not low.endswith(_GIT_CACHE_TEMPLATE_SUFFIXES):
+                    return False
+                if ".sqlite" in low:
+                    return False
+    except OSError:
+        return False
+
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        st = subprocess.run(
+            ["git", "-C", path, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if st.returncode != 0 or st.stdout.strip():
+        return False
+
+    try:
+        sym = subprocess.run(
+            ["git", "-C", path, "symbolic-ref", "-q", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if sym.returncode == 1:
+        # Detached HEAD: verify HEAD resolves cleanly (reject unborn/corrupt repos).
+        try:
+            rev = subprocess.run(
+                ["git", "-C", path, "rev-parse", "--verify", "-q", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                env=git_env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return rev.returncode == 0 and bool(rev.stdout.strip())
+    if sym.returncode != 0:
+        return False
+
+    try:
+        unpushed = subprocess.run(
+            ["git", "-C", path, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "1"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return unpushed.returncode == 0 and not unpushed.stdout.strip()
 
 
 def run_native_prunes(policy: Policy, dry_run: bool = True, timeout_s: float = 600.0) -> list[dict[str, Any]]:

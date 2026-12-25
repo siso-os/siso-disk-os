@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Bring another machine to the Disk OS release installed on this one, over ssh. For a machine that takes no updates by itself,
+# such as a client's Mac: only program files go there, and nothing but "current", "updated" or an error comes back.
+#
+#   push-release <ssh-host> <profile>        e.g. a timer: push-release client-mac mac-client-local-only
+#
+# Its settings stay as they are. The new release must start there before it is installed, and when it does not work
+# afterwards the one before it comes back.
+set -euo pipefail
+[ $# = 2 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+host=$1 profile=$2
+case $host$profile in *[!A-Za-z0-9._@-]*|-*) echo "push-release: a plain ssh host and profile, please" >&2; exit 2;; esac
+root=$(cd "${SISO_DISK_RELEASE:-$HOME/.local/share/siso-disk}" && pwd -P)
+[ -f "$root/disk_os/cli.py" ] || { echo "push-release: no release in $root" >&2; exit 1; }
+# The code itself is the version: a release number stays the same for weeks.
+id=$(cd "$root" && find bin disk_os hooks native ops -type f ! -name '*.pyc' ! -path '*/__pycache__/*' ! -name siso_fs_helper -print0 |
+  LC_ALL=C sort -z | xargs -0 cat | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16)
+remote() { ${SISO_DISK_SSH:-ssh -T -o BatchMode=yes -o ConnectTimeout=20} "$host" "$@"; }
+at=$(remote 'cat ~/.local/share/siso-disk/.pushed 2>/dev/null || :')
+[ "$at" != "$id" ] || { echo "current $id"; exit 0; }
+tar -C "$root" --exclude='__pycache__' --exclude='siso_fs_helper' --exclude='./site' --exclude='./assets' --exclude='./tests' -czf - . |
+  remote "set -eu; umask 077; PATH=\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH; export PATH
+    share=\$HOME/.local/share; live=\$share/siso-disk; new=\$share/siso-disk.incoming; old=\$share/siso-disk.before
+    rm -rf \"\$new\"; mkdir -p \"\$new\"; tar -xzf - -C \"\$new\"
+    \"\$new/bin/siso-disk\" --version >/dev/null
+    \"\$new/bin/siso-disk\" capacity --path \"\$HOME\" --jobs 1 --json >/dev/null || [ \$? = 3 ]
+    if [ -d \"\$live\" ]; then rm -rf \"\$old\"; cp -Rp \"\$live\" \"\$old\"; fi
+    if \"\$new/bin/siso-disk\" install-agent --profile $profile --json >\"\$new/said\" 2>&1 && siso-disk doctor --json >/dev/null; then
+      echo $id > \"\$live/.pushed\"; rm -rf \"\$new\"; echo updated $id
+    else
+      if [ -d \"\$old\" ]; then rm -rf \"\$live\"; cp -Rp \"\$old\" \"\$live\"; fi
+      tail -n 5 \"\$new/said\" >&2; rm -rf \"\$new\"; echo 'push-release: it did not work there, so the release before it is back' >&2; exit 1
+    fi"

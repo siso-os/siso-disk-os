@@ -361,6 +361,28 @@ def shared_memory(mem: dict[str, Any]) -> dict[str, Any]:
     return {**mem, "mem_total_bytes": total, "mem_avail_bytes": avail, "avail_pct": _percent(avail, total)}
 
 
+def _fmt_gib(value: int | None) -> str:
+    return "?" if value is None else f"{value / 1024**3:.2f} GiB"
+
+
+def format_memory_summary(mem: dict[str, Any]) -> str:
+    """Format memory reading showing both cgroup limit and host RAM when a cgroup limit applies."""
+    cg_limit = mem.get("cgroup_limit_bytes")
+    host_total = mem.get("host_mem_total_bytes")
+    host_avail = mem.get("host_mem_avail_bytes")
+    if cg_limit is not None and (host_total is not None or host_avail is not None):
+        cg_avail = mem.get("cgroup_headroom_bytes")
+        if cg_avail is None:
+            cg_avail = mem.get("mem_avail_bytes")
+        return f"cgroup {_fmt_gib(cg_avail)}/{_fmt_gib(cg_limit)} (host {_fmt_gib(host_avail)}/{_fmt_gib(host_total)})"
+    avail = mem.get("mem_avail_bytes")
+    total = mem.get("mem_total_bytes")
+    source = mem.get("mem_source")
+    if avail is None and total is None and source is None:
+        return "unavailable"
+    return f"{_fmt_gib(avail)}/{_fmt_gib(total)} ({source or 'unknown'})"
+
+
 def memory_pressure_reasons(mem: dict[str, Any]) -> list[str]:
     """Stable, independent stop signals. Callers must separately require a usable RAM reading.
 
@@ -422,7 +444,7 @@ def _probe_vm_sparse_disks() -> dict[str, Any]:
                 inst_dir = os.path.join(base, inst)
                 if not os.path.isdir(inst_dir):
                     continue
-                for fname in ("diffdisk", "datadisk"):
+                for fname in ("disk", "diffdisk", "datadisk"):
                     fp = os.path.join(inst_dir, fname)
                     if not os.path.isfile(fp) or os.path.islink(fp):
                         continue
@@ -490,6 +512,23 @@ def _probe_docker(deep: bool = False) -> dict[str, Any]:
         return {"status": f"error:{exc}"}
 
 
+def _probe_leaked_loops(sys_block: Path = Path("/sys/block")) -> list[dict[str, str]]:
+    """Fast read of Linux `/sys/block/loop*/loop/backing_file` (<2 ms) for deleted loop backing files."""
+    leaked: list[dict[str, str]] = []
+    try:
+        entries = list(os.scandir(sys_block))
+    except OSError:
+        return leaked
+    for entry in sorted(entries, key=lambda e: e.name):
+        if not entry.name.startswith("loop"):
+            continue
+        bf = Path(entry.path) / "loop" / "backing_file"
+        backing = _text(bf).strip()
+        if backing.endswith(" (deleted)"):
+            leaked.append({"device": entry.name, "backing_file": backing})
+    return leaked
+
+
 def _top_rss_processes(limit: int = 5) -> list[dict[str, Any]]:
     try:
         r = subprocess.run(
@@ -547,13 +586,16 @@ def collect_pressure(deep: bool = False, deadline_s: float = 1.8) -> dict[str, A
     docker = results["docker"] if isinstance(results["docker"], dict) else {"status": "timeout"}
     top_rss = results["top_rss"] if isinstance(results["top_rss"], list) else []
     tmpfs = results["tmpfs"] if isinstance(results["tmpfs"], list) else []
+    cpu = results["cpu"] if isinstance(results["cpu"], dict) and "decides" in results["cpu"] else _empty_cpu(
+        results["cpu"].get("status") if isinstance(results["cpu"], dict) else "timeout"
+    )
 
     swap_on_disk = mem.get("swap_on_disk_bytes")
     vm_reclaim = int(vm.get("reclaim_est_bytes", 0)) if vm.get("status") == "ok" else 0
     free_raw = health.df_free_bytes
     # Linux swap usage lives inside preallocated files or partitions. It does not reduce df.
     transient_swap = (swap_on_disk or 0) if sys_name == "Darwin" else 0
-    free_structural = free_raw + transient_swap + vm_reclaim
+    free_structural = (free_raw + transient_swap + vm_reclaim) if free_raw is not None else 0
 
     actions: list[dict[str, Any]] = []
     if vm.get("status") == "ok":
@@ -610,11 +652,19 @@ def collect_pressure(deep: bool = False, deadline_s: float = 1.8) -> dict[str, A
                 }
             )
 
+    hot_tmpfs = [
+        t
+        for t in tmpfs
+        if ((t.get("used_pct") or 0) >= 80.0)
+        or ((t.get("used_bytes") or 0) >= 1024**3 and (t.get("used_pct") or 0) >= 50.0)
+    ]
+    if hot_tmpfs and "tmpfs-pressure" not in signals:
+        signals.append("tmpfs-pressure")
     if "tmpfs-pressure" in signals:
-        hot = [t for t in tmpfs if (t.get("used_pct") or 0) >= TMPFS_PRESSURE_PCT]
+        hot = hot_tmpfs or [t for t in tmpfs if (t.get("used_pct") or 0) >= TMPFS_PRESSURE_PCT]
         actions.append(
             {
-                "severity": "CRITICAL" if any(t["used_pct"] >= 95 for t in hot) else "WARN",
+                "severity": "CRITICAL" if any((t.get("used_pct") or 0) >= 95 for t in hot) else "WARN",
                 "kind": "tmpfs-pressure",
                 "summary": "tmpfs (RAM) " + ", ".join(f"{t['path']} {t['used_pct']:.0f}%" for t in hot),
                 "command": "siso-disk tmp --apply (or wait for the 15-minute guard tmp sweep)",
@@ -622,13 +672,71 @@ def collect_pressure(deep: bool = False, deadline_s: float = 1.8) -> dict[str, A
             }
         )
 
+    df_total = health.df_total_bytes
+    has_total = isinstance(df_total, (int, float)) and not isinstance(df_total, bool) and df_total > 0
+    if free_raw is not None and isinstance(free_raw, (int, float)) and not isinstance(free_raw, bool):
+        pct_suffix = f" ({free_raw * 100.0 / df_total:.1f}%)" if has_total else ""
+        if free_raw < 5 * 1024**3 or (has_total and free_raw * 100 < df_total * 3):
+            signals.append("disk-emergency")
+            actions.append(
+                {
+                    "severity": "CRITICAL",
+                    "kind": "disk-emergency",
+                    "summary": f"Disk free critically low: {_fmt_gib(int(free_raw))}{pct_suffix}",
+                    "command": "siso-disk brief && siso-disk reset-to-core",
+                    "est_reclaim_bytes": 0,
+                }
+            )
+        elif free_raw < 15 * 1024**3 or (has_total and free_raw * 100 < df_total * 8):
+            signals.append("disk-critical")
+            actions.append(
+                {
+                    "severity": "WARN",
+                    "kind": "disk-critical",
+                    "summary": f"Disk free low: {_fmt_gib(int(free_raw))}{pct_suffix}",
+                    "command": "siso-disk brief && siso-disk autopilot --apply",
+                    "est_reclaim_bytes": 0,
+                }
+            )
+
+    if cpu.get("status") == "ok" and cpu.get("cores_idle") is not None and cpu.get("cores_total"):
+        if cpu["cores_idle"] <= 0.1 and (cpu.get("load_1m") or 0) >= cpu["cores_total"]:
+            signals.append("cpu-saturated")
+            actions.append(
+                {
+                    "severity": "WARN",
+                    "kind": "cpu-saturated",
+                    "summary": (
+                        f"CPU saturated ({cpu['cores_idle']:.2f}/{cpu['cores_total']:.0f} idle cores, "
+                        f"load_1m={cpu.get('load_1m')})"
+                    ),
+                    "command": "Pause or throttle parallel background jobs until CPU headroom returns",
+                    "est_reclaim_bytes": 0,
+                }
+            )
+
+    if sys_name == "Linux":
+        leaked_loops = _probe_leaked_loops()
+        if leaked_loops:
+            signals.append("loop-leak")
+            sample = ", ".join(f"{item['device']} ({item['backing_file']})" for item in leaked_loops[:3])
+            actions.append(
+                {
+                    "severity": "WARN",
+                    "kind": "loop-leak",
+                    "summary": f"{len(leaked_loops)} loop device(s) hold deleted backing file(s): {sample}",
+                    "command": "Detach orphaned loop devices with `sudo losetup -d /dev/<loopN>` after verifying mounts",
+                    "est_reclaim_bytes": 0,
+                }
+            )
+
     return {
         "engine": health.engine,
         "os": sys_name.lower(),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
         "tmpfs": tmpfs,
         "signals": signals,
-        "cpu": results["cpu"] if "decides" in results["cpu"] else _empty_cpu(results["cpu"]["status"]),
+        "cpu": cpu,
         "disk": {
             "total_bytes": health.df_total_bytes,
             "free_bytes": free_raw,

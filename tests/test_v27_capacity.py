@@ -103,6 +103,23 @@ class CapacityTests(unittest.TestCase):
             self.assertEqual(out["data"]["replay"]["samples"], 0)
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_no_cpu_skips_processor_sample_unless_processors_are_requested(self):
+        sample = dict(cores_total=8, cores_idle=6, error=None)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp, "XDG_STATE_HOME": tmp}), \
+                patch("disk_os.capacity.collect_cpu", return_value=sample) as probe:
+            def invoke(*params):
+                raw = io.StringIO()
+                with contextlib.redirect_stdout(raw):
+                    code = main(["capacity", "--json", "--path", tmp, *params])
+                return code, json.loads(raw.getvalue())["data"]
+            code, plain = invoke("--no-cpu")
+            self.assertEqual(probe.call_count, 0)
+            self.assertNotIn("cpu-unknown", plain["reasons"])
+            code, sampled = invoke()
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(plain["decision"], sampled["decision"])
+            invoke("--no-cpu", "--cores", "1")
+            self.assertEqual(probe.call_count, 2)
 
 if __name__ == "__main__":
     unittest.main()

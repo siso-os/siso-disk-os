@@ -1,18 +1,20 @@
 """Rebuildable multi-device fleet bootstrapper (Linux systemd + macOS LaunchAgents)."""
 from __future__ import annotations
 
+from collections import Counter
 from functools import partial
 from html import escape
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import socket
 import subprocess
 import time
-from typing import Any
+from typing import Any, Iterable
 
 from disk_os import house
 from disk_os.btrfs import detect_engine
@@ -123,7 +125,22 @@ def installed_profile() -> str:
 
 
 def external_scan(home: str) -> bool:
-    return os.path.isfile(os.path.join(home, "Library", "LaunchAgents", "com.siso.machines-siso-disk-scan.plist"))
+    label = "com.siso.machines-siso-disk-scan"
+    if not os.path.isfile(os.path.join(home, "Library", "LaunchAgents", f"{label}.plist")):
+        return False
+    if platform.system() != "Darwin":
+        return True
+    try:
+        res = subprocess.run(
+            ["launchctl", "print-disabled", f"gui/{os.getuid()}"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    for line in res.stdout.splitlines():
+        if f'"{label}"' in line and ("disabled" in line or "=> true" in line):
+            return False
+    return True
 
 
 def workspace_layout(home: str) -> dict[str, Any]:
@@ -607,7 +624,8 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
         units: dict[str, str] = growth
         raw_scan = f"/usr/bin/nice -n 19 /usr/sbin/taskpolicy -d throttle {q_bin} scan --fast --budget 0.45 && {q_bin} heartbeat --role mac-server --json"
         raw_ap = f"/usr/bin/nice -n 19 /usr/sbin/taskpolicy -d throttle {q_bin} autopilot --apply --min-idle-hours 48 --min-hib-mib 100"
-        raw_guard = f"/usr/bin/nice -n 19 /usr/sbin/taskpolicy -d throttle {q_bin} guard --apply --floor {GUARD_FLOOR_GIB['mac-server']:g}"
+        # Not `nice -n 19`: on 24 Dec twenty agents kept every processor busy, and a clean-up got 88 s of them in 102 minutes.
+        raw_guard = f"/usr/bin/nice -n 5 /usr/sbin/taskpolicy -d throttle {q_bin} guard --apply --floor {GUARD_FLOOR_GIB['mac-server']:g}"
 
         def _ssh_or_local(cmd_str: str) -> str:
             return xml_escape(
@@ -776,26 +794,43 @@ def _write_units(units: dict[str, str], sched_dir: str) -> tuple[list[str], list
 
 
 def _activate(units: list[str], sched_dir: str, os_name: str, restart: frozenset[str] | set[str] = frozenset()) -> list[str]:
-    """Load the units; timers in `restart` restart so a changed cadence (e.g. the 15-minute guard) applies now."""
+    """Load the units; timers in `restart` restart so a changed cadence (e.g. the 15-minute guard) applies now. The others keep
+    their time: a Mac starts counting again when a job is loaded, so on a day with an update every hour the hourly one never ran."""
     activated: list[str] = []
     if os_name == "Darwin":
         uid = os.getuid()
         for name in units:
             up = os.path.join(sched_dir, name)
-            subprocess.run(["launchctl", "bootout", f"gui/{uid}", up], capture_output=True)
-            proc = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", up], capture_output=True, text=True)
-            if proc.returncode == 0:
-                activated.append(name)
+            try:
+                if name not in restart and subprocess.run(
+                    ["launchctl", "print", f"gui/{uid}/{name.removesuffix('.plist')}"],
+                    capture_output=True,
+                    timeout=30,
+                ).returncode == 0:
+                    activated.append(name)
+                    continue
+                subprocess.run(["launchctl", "bootout", f"gui/{uid}", up], capture_output=True, timeout=30)
+                proc = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", up], capture_output=True, text=True, timeout=30)
+                if proc.returncode == 0:
+                    activated.append(name)
+            except subprocess.TimeoutExpired:
+                continue
     elif shutil.which("systemctl"):
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        try:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return activated
         for name in units:
             if not name.endswith(".timer"):
                 continue
-            proc = subprocess.run(["systemctl", "--user", "enable", "--now", name], capture_output=True, text=True)
-            if name in restart:
-                proc = subprocess.run(["systemctl", "--user", "restart", name], capture_output=True, text=True)
-            if proc.returncode == 0:
-                activated.append(name)
+            try:
+                proc = subprocess.run(["systemctl", "--user", "enable", "--now", name], capture_output=True, text=True, timeout=30)
+                if name in restart:
+                    proc = subprocess.run(["systemctl", "--user", "restart", name], capture_output=True, text=True, timeout=30)
+                if proc.returncode == 0:
+                    activated.append(name)
+            except subprocess.TimeoutExpired:
+                continue
     return activated
 
 
@@ -1028,3 +1063,240 @@ def install_agent(
         json.dump(machine_meta, fh, indent=2, sort_keys=True)
         fh.write("\n")
     return machine_meta
+
+
+_PATTERN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{1,95}$")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,64}$")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_PATH_PREFIX_MARKERS = ("/users/", "/home/", "/volumes/", "/private/", "/var/", "/tmp/", "/etc/", "/root/", "c:\\", "\\\\")
+_BUCKET_RANGE_RE = re.compile(
+    r"^(?:>=|>)?\s*(\d+(?:\.\d+)?)\s*(kib|kb|k|mib|mb|m|gib|gb|g|tib|tb|t|b)?"
+    r"\s*(?:-|to|\.\.)\s*(\d+(?:\.\d+)?)\s*(kib|kb|k|mib|mb|m|gib|gb|g|tib|tb|t|b)?$",
+    re.IGNORECASE,
+)
+_BUCKET_SINGLE_RE = re.compile(
+    r"^(?:>=|>)?\s*(\d+(?:\.\d+)?)\s*(kib|kb|k|mib|mb|m|gib|gb|g|tib|tb|t|b)?\s*\+?$",
+    re.IGNORECASE,
+)
+_UNIT_TO_GIB = {
+    "b": 1.0 / (1024**3),
+    "k": 1.0 / (1024**2),
+    "kb": 1.0 / (1024**2),
+    "kib": 1.0 / (1024**2),
+    "m": 1.0 / 1024.0,
+    "mb": 1.0 / 1024.0,
+    "mib": 1.0 / 1024.0,
+    "g": 1.0,
+    "gb": 1.0,
+    "gib": 1.0,
+    "t": 1024.0,
+    "tb": 1024.0,
+    "tib": 1024.0,
+}
+
+
+def _string_looks_private(val: str) -> bool:
+    if "\n" in val or "\r" in val or "@" in val or "\\" in val or "~" in val:
+        return True
+    if val.startswith("/") or len(val) > 160:
+        return True
+    low = val.lower()
+    if any(marker in low for marker in _PATH_PREFIX_MARKERS):
+        return True
+    if _IPV4_RE.search(val):
+        return True
+    return False
+
+
+def _fallback_validate_edge_case_event(ev: Any) -> bool:
+    """Strict zero-path/zero-PII fallback validator when `disk_os.catalog` is not yet installed."""
+    if not isinstance(ev, dict):
+        return False
+    pid = ev.get("pattern_id")
+    if not isinstance(pid, str) or not _PATTERN_ID_RE.match(pid):
+        return False
+    for key in ("os", "fs", "reclaim_class", "node", "node_id"):
+        val = ev.get(key)
+        if val is not None and (not isinstance(val, str) or not _SAFE_TOKEN_RE.match(val)):
+            return False
+    for val in ev.values():
+        if isinstance(val, str) and _string_looks_private(val):
+            return False
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str) and _string_looks_private(item):
+                    return False
+        elif isinstance(val, dict):
+            for sub in val.values():
+                if isinstance(sub, str) and _string_looks_private(sub):
+                    return False
+    return True
+
+
+def _validate_pattern_event(ev: Any) -> bool:
+    """Validate an edge-case event via `catalog.validate_edge_case_event`, failing closed on any error."""
+    if not isinstance(ev, dict):
+        return False
+    validator = None
+    try:
+        from disk_os import catalog
+
+        validator = getattr(catalog, "validate_edge_case_event", None)
+    except Exception:
+        validator = None
+    if callable(validator):
+        try:
+            res = validator(ev)
+        except Exception:
+            return False
+        if isinstance(res, tuple):
+            return bool(res[0]) if res else False
+        return bool(res)
+    return _fallback_validate_edge_case_event(ev)
+
+
+def _bytes_bucket_low_gib(bucket: Any) -> float:
+    """Lower bound in GiB for a privacy-safe size bucket string (e.g. '1-5GiB' -> 1.0, '50GiB+' -> 50.0)."""
+    try:
+        from disk_os import catalog
+
+        table = getattr(catalog, "BYTES_BUCKET_LOW_GIB", None)
+        if isinstance(table, dict) and isinstance(bucket, str) and bucket in table:
+            val = table[bucket]
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                return float(val)
+    except Exception:
+        pass
+    if not isinstance(bucket, str):
+        return 0.0
+    s = bucket.strip()
+    if not s or s.startswith("<"):
+        return 0.0
+    m = _BUCKET_RANGE_RE.match(s)
+    if m:
+        num = float(m.group(1))
+        unit = (m.group(2) or m.group(4) or "gib").lower()
+        return max(0.0, num * _UNIT_TO_GIB.get(unit, 1.0))
+    m = _BUCKET_SINGLE_RE.match(s)
+    if m:
+        num = float(m.group(1))
+        unit = (m.group(2) or "gib").lower()
+        return max(0.0, num * _UNIT_TO_GIB.get(unit, 1.0))
+    return 0.0
+
+
+def rollup_fleet_patterns(sources: Iterable[str | tuple[str, str]]) -> dict[str, Any]:
+    """Aggregate privacy-validated `edge-cases.jsonl` events across enrolled machines.
+
+    Every event is validated through `catalog.validate_edge_case_event(ev)`; invalid or PII-bearing lines
+    increment `rejected_events` and are never stored or echoed.
+    """
+    total_events = 0
+    rejected_events = 0
+    skipped_local_only_files = 0
+    nodes_seen: set[str] = set()
+    by_pattern: dict[str, dict[str, Any]] = {}
+
+    for idx, src in enumerate(sources):
+        explicit_node: str | None = None
+        if isinstance(src, tuple) and len(src) == 2:
+            explicit_node = str(src[0]) if src[0] is not None else None
+            filepath = os.fspath(src[1])
+        else:
+            filepath = os.fspath(src)
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+
+        file_blocked_local_only = False
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if len(line) > 65536:
+                rejected_events += 1
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                rejected_events += 1
+                continue
+            if isinstance(ev, dict) and (ev.get("local_only") is True or ev.get("export_allowed") is False):
+                file_blocked_local_only = True
+                break
+            if not _validate_pattern_event(ev):
+                rejected_events += 1
+                continue
+            pid = ev.get("pattern_id")
+            if not isinstance(pid, str) or not pid.strip():
+                rejected_events += 1
+                continue
+
+            ev_node = explicit_node
+            if not ev_node:
+                cand_node = ev.get("node") or ev.get("node_id")
+                ev_node = cand_node if isinstance(cand_node, str) and cand_node.strip() else f"src:{idx}"
+
+            total_events += 1
+            nodes_seen.add(ev_node)
+            bucket = by_pattern.setdefault(
+                pid,
+                {
+                    "nodes": set(),
+                    "occurrences": 0,
+                    "est_gib_low": 0.0,
+                    "os_seen": set(),
+                    "fs_seen": set(),
+                    "rules": Counter(),
+                    "classes": Counter(),
+                },
+            )
+            bucket["nodes"].add(ev_node)
+            bucket["occurrences"] += 1
+            bucket["est_gib_low"] += _bytes_bucket_low_gib(ev.get("bytes_bucket"))
+            os_val = ev.get("os")
+            if isinstance(os_val, str) and os_val.strip():
+                bucket["os_seen"].add(os_val.strip())
+            fs_val = ev.get("fs")
+            if isinstance(fs_val, str) and fs_val.strip():
+                bucket["fs_seen"].add(fs_val.strip())
+            rule_val = ev.get("suggested_rule")
+            if isinstance(rule_val, str) and rule_val.strip():
+                bucket["rules"][rule_val.strip()] += 1
+            cls_val = ev.get("reclaim_class")
+            if isinstance(cls_val, str) and cls_val.strip():
+                bucket["classes"][cls_val.strip()] += 1
+        if file_blocked_local_only:
+            skipped_local_only_files += 1
+
+    patterns: list[dict[str, Any]] = []
+    for pid, data in by_pattern.items():
+        devices_affected = len(data["nodes"])
+        est_gib_low = round(data["est_gib_low"], 2)
+        impact_score = round(est_gib_low * max(1, devices_affected), 2)
+        top_rule = min(data["rules"].items(), key=lambda kv: (-kv[1], kv[0]))[0] if data["rules"] else ""
+        top_class = min(data["classes"].items(), key=lambda kv: (-kv[1], kv[0]))[0] if data["classes"] else ""
+        patterns.append(
+            {
+                "pattern_id": pid,
+                "devices_affected": devices_affected,
+                "occurrences": data["occurrences"],
+                "est_gib_low": est_gib_low,
+                "impact_score": impact_score,
+                "os_seen": sorted(data["os_seen"]),
+                "fs_seen": sorted(data["fs_seen"]),
+                "suggested_rule": top_rule,
+                "reclaim_class": top_class,
+            }
+        )
+
+    patterns.sort(key=lambda row: (-row["impact_score"], -row["occurrences"], row["pattern_id"]))
+    return {
+        "total_events": total_events,
+        "rejected_events": rejected_events,
+        "skipped_local_only_files": skipped_local_only_files,
+        "nodes_count": len(nodes_seen),
+        "patterns": patterns,
+    }

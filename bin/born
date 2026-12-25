@@ -1,0 +1,14 @@
+#!/bin/sh
+# Git's post-checkout hook, for a copy that was just made and for no other checkout. $1 is the commit before: all zeros after
+# `git worktree add` and `git clone`. A sparse copy is made in two steps (`worktree add --no-checkout`, then `checkout`), and
+# its first files come with the second: there the copy is minutes old and has no mark yet. $3 is 1 when a branch, not a file,
+# was checked out. Nothing here may fail or hold up the command that made the copy (INV-41).
+dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || exit 0
+case ${1:-x} in
+  *[!0]*)
+    [ "${3:-0}" = 1 ] && [ ! -e "$dir/siso-shared" ] && [ -n "$(find "$dir/commondir" -mmin -10 2>/dev/null)" ] || exit 0 ;;
+esac
+: 2>/dev/null > "$dir/siso-shared"
+for name in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$name"; done
+"$(dirname "$0")/siso-disk" share --born </dev/null >/dev/null 2>&1
+exit 0

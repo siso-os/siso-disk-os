@@ -318,6 +318,24 @@ class ScratchTests(V29Base):
             res = sweep_scratch(self.policy(), self.store, apply=True, max_entries=1, issues_path=self.issues)
             self.assertEqual([os.path.basename(h["path"]) for h in res["held"]], [first], repr(text))
 
+    def test_a_name_that_only_looks_secret_holds_nothing(self) -> None:
+        # Put together here, so that no scanner takes this file for one with a key in it.
+        cert, key = ("-----BEGIN %s-----\nMII\n" % kind for kind in ("CERTIFICATE", "PRIVATE KEY"))
+        for name, file, text in (("public", "certifi/cacert.pem", cert), ("lists", "profile/first_party_sets.db", "xyz"),
+                                 ("empty", ".env", "\n\n"), ("key", "key.pem", key), ("short", ".env", "A=1")):
+            entry = os.path.join(self.root, name)
+            write(os.path.join(entry, file), text)  # met by the walk of the whole entry
+            write(os.path.join(entry, "package-lock.json"), "{}")
+            write(os.path.join(entry, "node_modules", "dep", os.path.basename(file)), text)  # met when the build dir is shed
+            age(entry, 10 * 24)
+        res = self.sweep(apply=False)
+        held = {os.path.basename(h["path"]): h for h in res["held"]}
+        self.assertEqual({n: h["reason"] for n, h in held.items()},
+                         {"public": "L4 HOLD: unbacked", "lists": "L4 HOLD: unbacked", "empty": "L4 HOLD: unbacked",
+                          "key": "sensitive-file:key.pem", "short": "sensitive-file:.env"})
+        for name in ("public", "lists", "empty"):
+            self.assertEqual([d["rel"] for d in held[name]["shed"]], ["node_modules"], name)
+
     def test_clean_live_pushed_clone_is_quarantined_72h_then_purged(self) -> None:
         entry = self.clone(os.path.join(self.root, "clone-a"))
         write(os.path.join(entry, "node_modules", "dep", "i.js"), "z" * 4096)
