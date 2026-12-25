@@ -12,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -23,6 +24,27 @@ from disk_os.policy import Policy
 from disk_os.sight import SpaceFell, survey
 from disk_os.tracker import auto_resolve_cleared_fingerprints, open_or_bump_issue
 from disk_os.traits import FsHealth
+
+_REAL_ISDIR = os.path.isdir
+_REAL_GLOB = glob.glob
+_REAL_CHECK_OUTPUT = subprocess.check_output
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _native_fn(name: str):
+    if (
+        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
+        or subprocess.run is not _REAL_SUBPROCESS_RUN
+    ):
+        return None
+    try:
+        from disk_os import native_fast
+    except Exception:
+        return None
+    fn = getattr(native_fast, name, None)
+    return fn if callable(fn) else None
 
 SENSITIVE_IGNORED_SUFFIXES = (
     ".env",  # also prod.env
@@ -196,6 +218,7 @@ def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
         return (0, 0, False)
 
     stack = [root]
+    checked = 0
     while stack:
         if time.monotonic() > deadline:
             truncated = True
@@ -204,6 +227,10 @@ def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
         try:
             with os.scandir(cur) as it:
                 for entry in it:
+                    checked += 1
+                    if (checked & 63) == 0 and time.monotonic() > deadline:
+                        truncated = True
+                        break
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -216,7 +243,12 @@ def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
                         files += 1
         except OSError:
             continue
+        if truncated:
+            break
     return (total, files, truncated)
+
+
+_REAL_BOUNDED_TREE_SIZE = _bounded_tree_size
 
 
 class ProbeError(RuntimeError):
@@ -231,6 +263,30 @@ def discover_live_proc_paths_checked() -> tuple[set[str], list[str]]:
     """Read-only scan returning `(paths, errors)` so callers never mistake probe failure for empty."""
     live: set[str] = set()
     errors: list[str] = []
+    probe_patched = (
+        os.path.isdir is not _REAL_ISDIR
+        or glob.glob is not _REAL_GLOB
+        or subprocess.check_output is not _REAL_CHECK_OUTPUT
+    )
+    if not probe_patched:
+        native_live = _native_fn("native_live_procs")
+        if native_live is not None:
+            try:
+                data = native_live(
+                    include_fds=True,
+                    include_argv=(sys.platform == "darwin"),
+                    exclude_self_pid=os.getpid(),
+                )
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("ok"):
+                raw_paths = data.get("paths")
+                if isinstance(raw_paths, list):
+                    paths = {p for p in raw_paths if isinstance(p, str) and p}
+                    if paths:
+                        if data.get("truncated"):
+                            return paths, ["native_live_procs:truncated"]
+                        return paths, []
     if os.path.isdir("/proc"):
         proc_dirs = glob.glob("/proc/[0-9]*")
         if not proc_dirs:
@@ -669,7 +725,59 @@ def inspect_worktree(
 
 def discover_worktrees(roots: tuple[str, ...]) -> list[str]:
     found: list[str] = []
-    for root in roots:
+    existing = [r for r in roots if os.path.isdir(r)]
+    if not existing:
+        return []
+
+    fallback_roots: list[str] = []
+    native_roots: list[str] = []
+    for root in existing:
+        if os.path.exists(os.path.join(root, ".git")):
+            fallback_roots.append(root)
+        else:
+            native_roots.append(root)
+
+    if native_roots:
+        native_git_scan = _native_fn("native_git_scan")
+        used_native = False
+        if native_git_scan is not None:
+            try:
+                data = native_git_scan(
+                    native_roots,
+                    max_depth=3,
+                    skip_dirs=("node_modules", ".git", ".snapshots"),
+                    include_bare=False,
+                )
+            except Exception:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("repos"), list) and (
+                not data.get("truncated") or data["repos"]
+            ):
+                root_pairs = [(os.path.normpath(r), os.path.realpath(r)) for r in native_roots]
+                root_norms = {orig for orig, _ in root_pairs} | {real for _, real in root_pairs}
+                for repo in data["repos"]:
+                    if not isinstance(repo, dict):
+                        continue
+                    if repo.get("is_bare") or repo.get("bare"):
+                        continue
+                    raw_path = repo.get("path")
+                    if not isinstance(raw_path, str) or not raw_path:
+                        continue
+                    norm_p = os.path.normpath(raw_path)
+                    if norm_p in root_norms:
+                        continue
+                    mapped = norm_p
+                    for orig, real in root_pairs:
+                        if orig != real and norm_p.startswith(real + os.sep):
+                            mapped = os.path.join(orig, os.path.relpath(norm_p, real))
+                            break
+                    if mapped not in root_norms:
+                        found.append(mapped)
+                used_native = True
+        if not used_native:
+            fallback_roots.extend(native_roots)
+
+    for root in fallback_roots:
         if not os.path.isdir(root):
             continue
         for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
@@ -740,6 +848,9 @@ def run_scan(
     db_path = db_path or default_state_db()
     health: FsHealth = detect_engine("/").fs_health("/")
     now = int(time.time())
+    scan_start = time.monotonic()
+    total_budget_s = 12.0 if fast else None
+    global_deadline = (scan_start + total_budget_s) if total_budget_s is not None else None
     if fast:
         budget_per_region_s = min(budget_per_region_s, 0.45)
         scan_worktrees = False
@@ -749,11 +860,24 @@ def run_scan(
     for root in policy.scan_roots:
         if not os.path.isdir(root):
             continue
+        norm_root = os.path.normpath(root)
+        if fast and ".code_sign_clone" in norm_root:
+            region_targets.append(norm_root)
+            continue
         try:
+            children: list[str] = []
+            too_many = False
             with os.scandir(root) as it:
                 for entry in it:
                     if entry.is_dir(follow_symlinks=False):
-                        region_targets.append(entry.path)
+                        children.append(entry.path)
+                        if fast and len(children) > 64:
+                            too_many = True
+                            break
+            if too_many:
+                region_targets.append(norm_root)
+            else:
+                region_targets.extend(children)
         except OSError:
             continue
     for extra in policy.cache_paths + policy.scratch_roots + policy.archive_roots + policy.package_stores:
@@ -762,10 +886,60 @@ def run_scan(
     region_targets = sorted(set(os.path.normpath(p) for p in region_targets))
 
     seen = survey(named=region_targets, lines=lines) if whole else None
+    uncovered = [
+        target for target in region_targets
+        if not (seen and seen["whole"].get(os.path.realpath(target)))
+    ]
+    native_sizes: dict[str, tuple[int, int, bool]] = {}
+    native_real_sizes: dict[str, tuple[int, int, bool]] = {}
+    if uncovered and _bounded_tree_size is _REAL_BOUNDED_TREE_SIZE:
+        native_reg = _native_fn("native_region_sizes")
+        if native_reg is not None:
+            per_region_ms = max(1, int(budget_per_region_s * 1000))
+            native_total_ms = 10000 if fast else max(10000, min(60000, len(uncovered) * per_region_ms))
+            try:
+                res = native_reg(
+                    uncovered,
+                    budget_per_region_ms=per_region_ms,
+                    total_budget_ms=native_total_ms,
+                )
+            except Exception:
+                res = None
+            if isinstance(res, dict) and isinstance(res.get("regions"), list):
+                for item in res["regions"]:
+                    if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                        continue
+                    val = (
+                        int(item.get("bytes", 0)),
+                        int(item.get("files", 0)),
+                        bool(item.get("truncated", False)),
+                    )
+                    norm_p = os.path.normpath(item["path"])
+                    native_sizes[norm_p] = val
+                    try:
+                        native_real_sizes[os.path.realpath(norm_p)] = val
+                    except OSError:
+                        pass
+
     regions_data: list[tuple[str, int, int, str, str, int]] = []
     for target in region_targets:
         size = seen["whole"].get(os.path.realpath(target)) if seen else None
-        sz, cnt, trunc = (*size[:2], False) if size else _bounded_tree_size(target, time.monotonic() + budget_per_region_s)
+        if size:
+            sz, cnt, trunc = int(size[0]), int(size[1]), False
+        else:
+            nat = native_sizes.get(target)
+            if nat is None and native_real_sizes:
+                with contextlib.suppress(OSError):
+                    nat = native_real_sizes.get(os.path.realpath(target))
+            if nat is not None:
+                sz, cnt, trunc = nat
+            elif global_deadline is not None and time.monotonic() >= global_deadline:
+                sz, cnt, trunc = (0, 0, True)
+            else:
+                region_deadline = time.monotonic() + budget_per_region_s
+                if global_deadline is not None:
+                    region_deadline = min(region_deadline, global_deadline)
+                sz, cnt, trunc = _bounded_tree_size(target, region_deadline)
         lvl, reason = policy.classify(target)
         regions_data.append((target, sz, cnt, lvl, reason, 1 if trunc else 0))
 

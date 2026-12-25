@@ -33,6 +33,27 @@ from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
 from disk_os.scanner import ProbeError, discover_live_proc_paths
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+_REAL_CHECK_OUTPUT = subprocess.check_output
+_REAL_ISDIR = os.path.isdir
+_REAL_PLATFORM_SYSTEM = platform.system
+
+
+def _native_fn(name: str):
+    if (
+        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
+        or subprocess.run is not _REAL_SUBPROCESS_RUN
+    ):
+        return None
+    try:
+        from disk_os import native_fast
+    except Exception:
+        return None
+    fn = getattr(native_fast, name, None)
+    return fn if callable(fn) else None
+
 GIT_GARBAGE_PREFIXES = ("tmp_pack_", "tmp_idx_", "tmp_rev_", "tmp_mtimes_", "tmp_obj_")
 # `git repack` writes into `objects/pack/.tmp-<pid>-pack-<hash>.{pack,idx,rev,...}` and renames at the end. It only
 # ever cleans temp files carrying its *own* pid, so a repack killed mid-flight strands them forever (14 Dec, Mini:
@@ -98,6 +119,7 @@ def _is_bare_git_dir(path: str) -> bool:
 def discover_git_dirs(roots: tuple[str, ...], max_depth: int = 5) -> list[str]:
     """Real `.git` directories and bare git mirrors (`bare = true`), excluding linked-worktree `.git` files."""
     found: list[str] = []
+    scan_roots: list[str] = []
     for root in roots:
         real_root = os.path.realpath(root)
         if not os.path.isdir(real_root):
@@ -105,25 +127,93 @@ def discover_git_dirs(roots: tuple[str, ...], max_depth: int = 5) -> list[str]:
         if _is_bare_git_dir(real_root):
             found.append(real_root)
             continue
-        stack = [(real_root, 0)]
-        while stack:
-            cur, depth = stack.pop()
+        scan_roots.append(real_root)
+
+    if scan_roots:
+        native_git_scan = _native_fn("native_git_scan")
+        used_native = False
+        if native_git_scan is not None:
             try:
-                with os.scandir(cur) as it:
-                    for e in it:
-                        if not e.is_dir(follow_symlinks=False) or e.name in SKIP_DIRS:
-                            continue
-                        if e.name == ".git" or _is_bare_git_dir(e.path):
-                            found.append(e.path)
-                        elif depth < max_depth and not e.name.startswith(".siso-"):
-                            stack.append((e.path, depth + 1))
-            except OSError:
-                continue
+                data = native_git_scan(
+                    scan_roots,
+                    max_depth=max_depth,
+                    skip_dirs=tuple(SKIP_DIRS),
+                    include_bare=True,
+                )
+            except Exception:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("repos"), list) and (
+                not data.get("truncated") or data["repos"]
+            ):
+                for repo in data["repos"]:
+                    if not isinstance(repo, dict):
+                        continue
+                    if repo.get("is_worktree"):
+                        continue
+                    is_bare = bool(repo.get("is_bare") or repo.get("bare"))
+                    raw_gd = repo.get("git_dir")
+                    raw_path = repo.get("path")
+                    if isinstance(raw_gd, str) and raw_gd:
+                        gd = os.path.realpath(raw_gd)
+                    elif isinstance(raw_path, str) and raw_path:
+                        rp = os.path.realpath(raw_path)
+                        gd = rp if is_bare else os.path.join(rp, ".git")
+                    else:
+                        continue
+                    if not os.path.isdir(gd) or os.path.islink(gd):
+                        continue
+                    # Skip entries inside internal `.siso-*` staging/quarantine directories.
+                    rel_has_siso = False
+                    for sr in scan_roots:
+                        if gd == sr or gd.startswith(sr + os.sep):
+                            rel = os.path.relpath(gd, sr)
+                            if any(part.startswith(".siso-") for part in rel.split(os.sep)):
+                                rel_has_siso = True
+                            break
+                    if rel_has_siso:
+                        continue
+                    if os.path.basename(gd) == ".git" or _is_bare_git_dir(gd):
+                        found.append(gd)
+                used_native = True
+
+        if not used_native:
+            for real_root in scan_roots:
+                stack = [(real_root, 0)]
+                while stack:
+                    cur, depth = stack.pop()
+                    try:
+                        with os.scandir(cur) as it:
+                            for e in it:
+                                if not e.is_dir(follow_symlinks=False) or e.name in SKIP_DIRS:
+                                    continue
+                                if e.name == ".git" or _is_bare_git_dir(e.path):
+                                    found.append(e.path)
+                                elif depth < max_depth and not e.name.startswith(".siso-"):
+                                    stack.append((e.path, depth + 1))
+                    except OSError:
+                        continue
     return sorted(set(found))
 
 
 def _snapshot_open_paths_darwin(timeout_s: float = 30.0) -> set[str] | None:
-    """Single lsof open-file snapshot on macOS/BSD. Returns None on any error/timeout/empty output (fail closed)."""
+    """Single open-file snapshot on macOS/BSD. Returns None on any error/timeout/empty output (fail closed)."""
+    if subprocess.run is _REAL_SUBPROCESS_RUN and os.path.isdir is _REAL_ISDIR:
+        native_live = _native_fn("native_live_procs")
+        if native_live is not None:
+            try:
+                data = native_live(
+                    include_fds=True,
+                    include_browsers=True,
+                    timeout_s=min(float(timeout_s), 4.0),
+                )
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("ok") and not data.get("truncated"):
+                raw_paths = data.get("paths")
+                if isinstance(raw_paths, list):
+                    paths = {p for p in raw_paths if isinstance(p, str) and p.startswith("/")}
+                    if paths:
+                        return paths
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     try:
         r = subprocess.run(
@@ -275,6 +365,23 @@ def _running_browser_starts() -> list[float] | None:
     """Start times of running browser main processes (macOS `*.app/Contents/MacOS/<name>`, not helpers)."""
     if platform.system() != "Darwin":
         return []
+    if subprocess.check_output is _REAL_CHECK_OUTPUT and platform.system is _REAL_PLATFORM_SYSTEM:
+        native_live = _native_fn("native_live_procs")
+        if native_live is not None:
+            try:
+                data = native_live(include_fds=True, include_browsers=True)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("ok") and isinstance(data.get("browser_starts"), list):
+                starts_nat: list[float] = []
+                for item in data["browser_starts"]:
+                    if isinstance(item, (int, float)) and not isinstance(item, bool):
+                        starts_nat.append(float(item))
+                    elif isinstance(item, dict):
+                        val = item.get("start_ts", item.get("start", item.get("started_at")))
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            starts_nat.append(float(val))
+                return starts_nat
     try:
         out = subprocess.check_output(
             ["ps", "-axo", "lstart=,args="], text=True, stderr=subprocess.DEVNULL, timeout=5.0

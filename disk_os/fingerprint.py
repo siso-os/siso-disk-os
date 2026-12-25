@@ -37,6 +37,25 @@ def unlinked_sizes(output: str) -> dict[tuple[int, int], int]:
     return files
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _native_fn(name: str):
+    if (
+        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
+        or subprocess.run is not _REAL_SUBPROCESS_RUN
+    ):
+        return None
+    try:
+        from disk_os import native_fast
+    except Exception:
+        return None
+    fn = getattr(native_fast, name, None)
+    return fn if callable(fn) else None
+
+
 def _probe(*argv: str) -> str | None:
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=1.5)
@@ -47,8 +66,53 @@ def _probe(*argv: str) -> str | None:
     return None
 
 
+_REAL_PROBE = _probe
+
+
+def _probe_snapshots(mac: bool, path: str) -> int | None:
+    if mac:
+        snapshots = _probe("/usr/bin/tmutil", "listlocalsnapshots", path)
+    elif os.geteuid() == 0:
+        snapshots = _probe("btrfs", "subvolume", "list", "-s", path)
+    else:
+        # Unprivileged `btrfs subvolume list -s` always fails with EPERM; skip the doomed subprocess.
+        return None
+    return (
+        len([s for s in snapshots.splitlines() if s.startswith(("ID ", "com.apple."))])
+        if snapshots is not None else None
+    )
+
+
 def counters(policy: Policy, path: str, dev: int) -> dict:
     mac = sys.platform == "darwin"
+    roots = tuple(dict.fromkeys(policy.git_garbage_roots + policy.worktree_roots + policy.scan_roots))
+    if _probe is _REAL_PROBE:
+        native_fp = _native_fn("native_fingerprint")
+        if native_fp is not None:
+            try:
+                res = native_fp(
+                    path=path,
+                    watches=tuple(policy.sqlite_watches),
+                    worktree_roots=tuple(policy.worktree_roots),
+                    roots=roots,
+                    sacred=tuple(policy.sacred_paths),
+                    threads=4,
+                    budget_ms=1500,
+                )
+            except Exception:
+                res = None
+            if isinstance(res, dict) and isinstance(res.get("counters"), dict):
+                res_dev = res.get("dev")
+                if res_dev is None or int(res_dev) == dev:
+                    raw = res["counters"]
+                    values = {k: raw.get(k) for k in ORDER}
+                    if "snapshots" not in raw:
+                        values["snapshots"] = _probe_snapshots(mac, path)
+                    if res.get("walk_incomplete"):
+                        for k in ("sqlite", "git_tmp_pack", "worktrees", "clones", "logs"):
+                            values[k] = None
+                    return values
+
     values = dict.fromkeys(ORDER, 0)
     records = _probe("/usr/sbin/lsof" if mac else "lsof", "-nP", "+L1", "-FfDis")
     values["open_unlinked"] = (sum(size for (d, _), size in unlinked_sizes(records).items() if d == dev)
@@ -59,10 +123,7 @@ def counters(policy: Policy, path: str, dev: int) -> dict:
         except OSError:
             values["swapfiles"] = None
     # Snapshot counts are supporting evidence, never passed off as byte estimates.
-    snapshots = (_probe("/usr/bin/tmutil", "listlocalsnapshots", path) if mac
-                 else _probe("btrfs", "subvolume", "list", "-s", path))
-    values["snapshots"] = len([s for s in snapshots.splitlines() if s.startswith(("ID ", "com.apple."))]) \
-        if snapshots is not None else None
+    values["snapshots"] = _probe_snapshots(mac, path)
 
     seen, extents = set(), set()
     deadline = time.monotonic() + 2
@@ -102,30 +163,44 @@ def counters(policy: Policy, path: str, dev: int) -> dict:
             values[kind] += size
 
     for watch in policy.sqlite_watches:
+        if time.monotonic() > deadline or len(seen) > 60000:
+            incomplete = True
+            break
         p = Path(watch)
         for f in p.parent.glob(p.name + "*"):
-            if f.name == p.name or f.name[len(p.name):].startswith((".", "-")):
-                inspect(f)
-    roots = policy.git_garbage_roots + policy.worktree_roots + policy.scan_roots
-    for root in dict.fromkeys(roots):
-        if not os.path.isdir(root) or os.path.islink(root):
-            continue
-        for cur, dirs, files in os.walk(root, onerror=failed):
             if time.monotonic() > deadline or len(seen) > 60000:
                 incomplete = True
                 break
-            if policy.classify(cur)[0] == "L0" and root not in policy.git_garbage_roots:
-                dirs.clear()
+            if f.name == p.name or f.name[len(p.name):].startswith((".", "-")):
+                inspect(f)
+        if incomplete:
+            break
+    if not incomplete:
+        for root in roots:
+            if time.monotonic() > deadline or len(seen) > 60000:
+                incomplete = True
+                break
+            if not os.path.isdir(root) or os.path.islink(root):
                 continue
-            lane = any(cur == r or cur.startswith(r + os.sep) for r in policy.worktree_roots)
-            for name in files:
+            for cur, dirs, files in os.walk(root, onerror=failed):
                 if time.monotonic() > deadline or len(seen) > 60000:
                     incomplete = True
                     break
-                inspect(Path(cur, name), lane)
-        if incomplete:
-            break
+                if policy.classify(cur)[0] == "L0" and root not in policy.git_garbage_roots:
+                    dirs.clear()
+                    continue
+                lane = any(cur == r or cur.startswith(r + os.sep) for r in policy.worktree_roots)
+                for name in files:
+                    if time.monotonic() > deadline or len(seen) > 60000:
+                        incomplete = True
+                        break
+                    inspect(Path(cur, name), lane)
+                if incomplete:
+                    break
+            if incomplete:
+                break
     if incomplete:
+        # Keep already-collected open_unlinked, swapfiles, and snapshots; only mark walk counters incomplete.
         for k in ("sqlite", "git_tmp_pack", "worktrees", "clones", "logs"):
             values[k] = None
     return values

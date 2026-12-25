@@ -3,96 +3,213 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import json
 import math
-import subprocess
 import os
 import sqlite3
+import subprocess
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from disk_os.archive import ArchiveError, archive_git_ref, preserve
-from disk_os import atlas as atlas_mod, core_reset, fingerprint, native_fast, release, telemetry, tiering
-from disk_os.fleet import LOCAL_ONLY, STATES, rollup_fleet_patterns
-from disk_os import finished, propose, router, share, usage
-from disk_os.autopilot import ALARM_LAST, ROOMY_S, URGENT_SURVEY_S, alarm_lines, full_speed, holders_in_words, is_roomy, is_urgent, optimize_audit, report_big_folders, run_autopilot, run_guard, save_unsaved, send_digest, sound_alarm, sweep_finished
-from disk_os.capacity import Workload, capacity, gib_bytes, run as run_budgeted, thousandths
-from disk_os.clones import unique_usage
-from disk_os.compress import compress_folders
-from disk_os.dedupe import dedupe_group, dedupe_policy_groups
-from disk_os.dup_repos import audit_duplicate_repos
-from disk_os.reapers import (
-    detect_orphaned_headless_browsers,
-    prune_git_garbage,
-    reap_orphaned_headless_browsers,
-)
-from disk_os.btrfs import detect_engine
-from disk_os.fleet import GUARD_FLOOR_GIB, external_scan, install_agent, installed_profile, units_stale
-from disk_os.fleet_plane import (
-    VERSION,
-    build_heartbeat,
-    burn_text,
-    collect_fleet,
-    default_notice_path,
-    display_node_id,
-    node_labels,
-    notify_low_disks,
-    render_fleet_html,
-)
-from disk_os.fs_ops import FsOpError, run_lock
-from disk_os.kernels import clone_deps, compact_sqlite
-from disk_os.leases import LeaseError, LeaseStore, default_lease_db
-from disk_os.mutator import (
-    SafetyRefusal,
-    hibernate_worktree,
-    purge_quarantine,
-    quarantine_worktree,
-    undo_quarantine,
-)
-from disk_os.packs import merge_small_packs
-from disk_os.thin import thin_clones
-from disk_os.policy import Policy
-from disk_os.pressure import collect_cpu, collect_pressure, format_memory_summary
-from disk_os.tracker import list_issues
-from disk_os.scratch import adopt_scratch, discover_scratch_entries, sweep_scratch
-from disk_os.holders import rows_of, surveys
-from disk_os.sight import explain
-from disk_os.tmpwatch import (
-    PERSISTENT_GATE_H,
-    root_kind,
-    stale_persistent_entries,
-    sweep_tmp,
-    tmpfs_health,
-)
-from disk_os.autopilot import worktree_activity_ns
-from disk_os.scanner import (
-    SNAPSHOT_EVERY_S,
-    _bounded_tree_size,
-    default_state_db,
-    dump_json_envelope,
-    format_bytes,
-    init_db,
-    inspect_sqlite_db,
-    parse_duration_seconds,
-    query_latest_snapshot_id,
-    refresh_snapshot,
-    run_scan,
-)
-from disk_os.tracker import (
-    add_task,
-    complete_task,
-    list_issues,
-    list_tasks,
-    open_or_bump_issue,
-    solve_issue,
-)
+if TYPE_CHECKING:
+    from disk_os.policy import Policy
 
 GIB = 1024**3
+LOCAL_ONLY = "mac-client-local-only"
+STATES = ("healthy", "watch", "constrained", "hold", "emergency")
+_PROFILE_CHOICES = ("linux-vps", "linux-workstation", "mac-client", "mac-client-local-only", "mac-server")
+
+
+def default_state_db() -> str:
+    state_home = os.environ.get(
+        "XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state")
+    )
+    return os.path.join(state_home, "siso-disk", "index.sqlite")
+
+
+def default_lease_db() -> str:
+    state_home = os.environ.get(
+        "XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state")
+    )
+    return os.path.join(state_home, "siso-disk", "state.sqlite")
+
+
+def format_bytes(num: int) -> str:
+    sign = "-" if num < 0 else ""
+    val = float(abs(num))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{sign}{val:.2f} {unit}" if unit != "B" else f"{sign}{int(val)} B"
+        val /= 1024.0
+    return f"{sign}{val:.2f} TiB"
+
+
+def dump_json_envelope(ok: bool, elapsed_ms: int, data: Any, hints: list[str] | None = None) -> str:
+    return json.dumps(
+        {
+            "schema": "siso-disk.cli.v1",
+            "ok": ok,
+            "elapsed_ms": elapsed_ms,
+            "data": data,
+            "hints": hints or [],
+        },
+        indent=2,
+        sort_keys=False,
+    )
+
+
+_LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
+    "ArchiveError": ("disk_os.archive", "ArchiveError"),
+    "archive_git_ref": ("disk_os.archive", "archive_git_ref"),
+    "preserve": ("disk_os.archive", "preserve"),
+    "atlas_mod": ("disk_os.atlas", None),
+    "core_reset": ("disk_os.core_reset", None),
+    "fingerprint": ("disk_os.fingerprint", None),
+    "native_fast": ("disk_os.native_fast", None),
+    "release": ("disk_os.release", None),
+    "telemetry": ("disk_os.telemetry", None),
+    "tiering": ("disk_os.tiering", None),
+    "finished": ("disk_os.finished", None),
+    "propose": ("disk_os.propose", None),
+    "router": ("disk_os.router", None),
+    "share": ("disk_os.share", None),
+    "usage": ("disk_os.usage", None),
+    "rollup_fleet_patterns": ("disk_os.fleet", "rollup_fleet_patterns"),
+    "GUARD_FLOOR_GIB": ("disk_os.fleet", "GUARD_FLOOR_GIB"),
+    "external_scan": ("disk_os.fleet", "external_scan"),
+    "install_agent": ("disk_os.fleet", "install_agent"),
+    "installed_profile": ("disk_os.fleet", "installed_profile"),
+    "units_stale": ("disk_os.fleet", "units_stale"),
+    "ALARM_LAST": ("disk_os.autopilot", "ALARM_LAST"),
+    "ROOMY_S": ("disk_os.autopilot", "ROOMY_S"),
+    "URGENT_SURVEY_S": ("disk_os.autopilot", "URGENT_SURVEY_S"),
+    "alarm_lines": ("disk_os.autopilot", "alarm_lines"),
+    "full_speed": ("disk_os.autopilot", "full_speed"),
+    "holders_in_words": ("disk_os.autopilot", "holders_in_words"),
+    "is_roomy": ("disk_os.autopilot", "is_roomy"),
+    "is_urgent": ("disk_os.autopilot", "is_urgent"),
+    "optimize_audit": ("disk_os.autopilot", "optimize_audit"),
+    "report_big_folders": ("disk_os.autopilot", "report_big_folders"),
+    "run_autopilot": ("disk_os.autopilot", "run_autopilot"),
+    "run_guard": ("disk_os.autopilot", "run_guard"),
+    "save_unsaved": ("disk_os.autopilot", "save_unsaved"),
+    "send_digest": ("disk_os.autopilot", "send_digest"),
+    "sound_alarm": ("disk_os.autopilot", "sound_alarm"),
+    "sweep_finished": ("disk_os.autopilot", "sweep_finished"),
+    "worktree_activity_ns": ("disk_os.autopilot", "worktree_activity_ns"),
+    "Workload": ("disk_os.capacity", "Workload"),
+    "capacity": ("disk_os.capacity", "capacity"),
+    "gib_bytes": ("disk_os.capacity", "gib_bytes"),
+    "run_budgeted": ("disk_os.capacity", "run"),
+    "thousandths": ("disk_os.capacity", "thousandths"),
+    "unique_usage": ("disk_os.clones", "unique_usage"),
+    "compress_folders": ("disk_os.compress", "compress_folders"),
+    "dedupe_group": ("disk_os.dedupe", "dedupe_group"),
+    "dedupe_policy_groups": ("disk_os.dedupe", "dedupe_policy_groups"),
+    "audit_duplicate_repos": ("disk_os.dup_repos", "audit_duplicate_repos"),
+    "detect_orphaned_headless_browsers": ("disk_os.reapers", "detect_orphaned_headless_browsers"),
+    "prune_git_garbage": ("disk_os.reapers", "prune_git_garbage"),
+    "reap_orphaned_headless_browsers": ("disk_os.reapers", "reap_orphaned_headless_browsers"),
+    "detect_engine": ("disk_os.btrfs", "detect_engine"),
+    "VERSION": ("disk_os.release", "VERSION"),
+    "build_heartbeat": ("disk_os.fleet_plane", "build_heartbeat"),
+    "burn_text": ("disk_os.fleet_plane", "burn_text"),
+    "collect_fleet": ("disk_os.fleet_plane", "collect_fleet"),
+    "default_notice_path": ("disk_os.fleet_plane", "default_notice_path"),
+    "display_node_id": ("disk_os.fleet_plane", "display_node_id"),
+    "node_labels": ("disk_os.fleet_plane", "node_labels"),
+    "notify_low_disks": ("disk_os.fleet_plane", "notify_low_disks"),
+    "render_fleet_html": ("disk_os.fleet_plane", "render_fleet_html"),
+    "FsOpError": ("disk_os.fs_ops", "FsOpError"),
+    "run_lock": ("disk_os.fs_ops", "run_lock"),
+    "clone_deps": ("disk_os.kernels", "clone_deps"),
+    "compact_sqlite": ("disk_os.kernels", "compact_sqlite"),
+    "LeaseError": ("disk_os.leases", "LeaseError"),
+    "LeaseStore": ("disk_os.leases", "LeaseStore"),
+    "SafetyRefusal": ("disk_os.mutator", "SafetyRefusal"),
+    "hibernate_worktree": ("disk_os.mutator", "hibernate_worktree"),
+    "purge_quarantine": ("disk_os.mutator", "purge_quarantine"),
+    "quarantine_worktree": ("disk_os.mutator", "quarantine_worktree"),
+    "undo_quarantine": ("disk_os.mutator", "undo_quarantine"),
+    "merge_small_packs": ("disk_os.packs", "merge_small_packs"),
+    "thin_clones": ("disk_os.thin", "thin_clones"),
+    "Policy": ("disk_os.policy", "Policy"),
+    "collect_cpu": ("disk_os.pressure", "collect_cpu"),
+    "collect_pressure": ("disk_os.pressure", "collect_pressure"),
+    "format_memory_summary": ("disk_os.pressure", "format_memory_summary"),
+    "adopt_scratch": ("disk_os.scratch", "adopt_scratch"),
+    "discover_scratch_entries": ("disk_os.scratch", "discover_scratch_entries"),
+    "sweep_scratch": ("disk_os.scratch", "sweep_scratch"),
+    "rows_of": ("disk_os.holders", "rows_of"),
+    "surveys": ("disk_os.holders", "surveys"),
+    "explain": ("disk_os.sight", "explain"),
+    "PERSISTENT_GATE_H": ("disk_os.tmpwatch", "PERSISTENT_GATE_H"),
+    "root_kind": ("disk_os.tmpwatch", "root_kind"),
+    "stale_persistent_entries": ("disk_os.tmpwatch", "stale_persistent_entries"),
+    "sweep_tmp": ("disk_os.tmpwatch", "sweep_tmp"),
+    "tmpfs_health": ("disk_os.tmpwatch", "tmpfs_health"),
+    "SNAPSHOT_EVERY_S": ("disk_os.scanner", "SNAPSHOT_EVERY_S"),
+    "_bounded_tree_size": ("disk_os.scanner", "_bounded_tree_size"),
+    "init_db": ("disk_os.scanner", "init_db"),
+    "inspect_sqlite_db": ("disk_os.scanner", "inspect_sqlite_db"),
+    "parse_duration_seconds": ("disk_os.scanner", "parse_duration_seconds"),
+    "query_latest_snapshot_id": ("disk_os.scanner", "query_latest_snapshot_id"),
+    "refresh_snapshot": ("disk_os.scanner", "refresh_snapshot"),
+    "run_scan": ("disk_os.scanner", "run_scan"),
+    "add_task": ("disk_os.tracker", "add_task"),
+    "complete_task": ("disk_os.tracker", "complete_task"),
+    "list_issues": ("disk_os.tracker", "list_issues"),
+    "list_tasks": ("disk_os.tracker", "list_tasks"),
+    "open_or_bump_issue": ("disk_os.tracker", "open_or_bump_issue"),
+    "solve_issue": ("disk_os.tracker", "solve_issue"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a deferred disk_os attribute while honoring test patches on disk_os.cli."""
+    g = globals()
+    if name in g:
+        return g[name]
+    spec = _LAZY_ATTRS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr = spec
+    mod = importlib.import_module(mod_name)
+    val = mod if attr is None else getattr(mod, attr)
+    g[name] = val
+    return val
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy(name)
+
+
+def _handled_exceptions() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = [
+        KeyError,
+        ValueError,
+        OSError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ]
+    for mod_name, cls_name in (
+        ("disk_os.mutator", "SafetyRefusal"),
+        ("disk_os.leases", "LeaseError"),
+        ("disk_os.archive", "ArchiveError"),
+        ("disk_os.fs_ops", "FsOpError"),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                types.append(cls)
+    return tuple(types)
 
 
 def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]]:
-    health = detect_engine("/").fs_health("/")
+    health = _lazy("detect_engine")("/").fs_health("/")
     findings: list[dict[str, Any]] = []
     score = 100
 
@@ -169,25 +286,27 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
 
     # 3. Large watched SQLite DBs.
     dbs: list[dict[str, Any]] = []
-    for watch in policy.sqlite_watches:
-        info = inspect_sqlite_db(watch)
-        if not info:
-            continue
-        dbs.append(info)
-        total_db = info["main_bytes"] + info["wal_bytes"]
-        if total_db >= 2 * GIB:
-            score -= 5
-            findings.append(
-                {
-                    "severity": "WARN",
-                    "code": "large-sqlite-db",
-                    "penalty": -5,
-                    "detail": (
-                        f"{watch} is {format_bytes(total_db)} "
-                        f"(freelist {format_bytes(info['freelist_bytes'])})"
-                    ),
-                }
-            )
+    if policy.sqlite_watches:
+        inspect_db = _lazy("inspect_sqlite_db")
+        for watch in policy.sqlite_watches:
+            info = inspect_db(watch)
+            if not info:
+                continue
+            dbs.append(info)
+            total_db = info["main_bytes"] + info["wal_bytes"]
+            if total_db >= 2 * GIB:
+                score -= 5
+                findings.append(
+                    {
+                        "severity": "WARN",
+                        "code": "large-sqlite-db",
+                        "penalty": -5,
+                        "detail": (
+                            f"{watch} is {format_bytes(total_db)} "
+                            f"(freelist {format_bytes(info['freelist_bytes'])})"
+                        ),
+                    }
+                )
 
     # 4. Latest index checks (if available, zero slow walks inside doctor).
     index_age_s: int | None = None
@@ -196,7 +315,7 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
     if os.path.isfile(db_path):
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         try:
-            snap_id = query_latest_snapshot_id(conn)
+            snap_id = _lazy("query_latest_snapshot_id")(conn)
             if snap_id is not None:
                 ts = conn.execute("SELECT ts FROM snapshots WHERE id=?", (snap_id,)).fetchone()[0]
                 index_age_s = max(0, int(time.time()) - int(ts))
@@ -213,11 +332,13 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
     # 5. v2.9: tmpfs fill (RAM), stale /var/tmp, unbacked scratch and stale scheduler units.
     tmp_health: list[dict[str, Any]] = []
     tmp_paths = policy.tmp_roots or ("/tmp",)
+    rk_fn = _lazy("root_kind")
+    th_fn = _lazy("tmpfs_health")
     for tp in tmp_paths:
         try:
-            if not os.path.isdir(tp) or root_kind(tp) != "tmpfs":
+            if not os.path.isdir(tp) or rk_fn(tp) != "tmpfs":
                 continue
-            h = tmpfs_health(tp, du_budget_s=0.0, top_n=0)
+            h = th_fn(tp, du_budget_s=0.0, top_n=0)
         except OSError:
             continue
         tmp_health.append(h)
@@ -229,19 +350,19 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
             score -= 8
             findings.append({"severity": "WARN", "code": "tmpfs-high", "penalty": -8,
                              "detail": f"{tp} tmpfs (RAM) is {h['used_pct']:.0f}% full"})
-    stale_tmp = stale_persistent_entries(policy)
+    stale_tmp = _lazy("stale_persistent_entries")(policy)
     if stale_tmp["count"] > 0:
         score -= 3
         findings.append({"severity": "WARN", "code": "var-tmp-stale", "penalty": -3,
                          "detail": f"{stale_tmp['count']} own entr(y/ies) in persistent tmp roots idle > "
-                                   f"{PERSISTENT_GATE_H:.0f}h (`siso-disk tmp`)"})
-    unbacked = [i for i in list_issues(status="open", scope="local")
+                                   f"{_lazy('PERSISTENT_GATE_H'):.0f}h (`siso-disk tmp`)"})
+    unbacked = [i for i in _lazy("list_issues")(status="open", scope="local")
                 if str(i.get("fingerprint", "")).startswith("scratch:unbacked:")]
     if unbacked:
         score -= 5
         findings.append({"severity": "WARN", "code": "scratch-unbacked", "penalty": -5,
                          "detail": ", ".join(f"{i['fingerprint'].split(':', 2)[2]}: {i.get('title', '')}" for i in unbacked[:3])})
-    units = units_stale()
+    units = _lazy("units_stale")()
     if units and units["stale"]:
         score -= 5
         findings.append({"severity": "WARN", "code": "units-stale", "penalty": -5,
@@ -260,7 +381,7 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
             }
         )
 
-    orphaned_browsers = detect_orphaned_headless_browsers(min_age_s=600)
+    orphaned_browsers = _lazy("detect_orphaned_headless_browsers")(min_age_s=600)
     if orphaned_browsers:
         tot_rss = sum(int(b.get("rss_bytes", 0)) for b in orphaned_browsers)
         score -= 5
@@ -292,7 +413,7 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
             "policy_source": policy.policy_source,
             "index_age_s": index_age_s,
             "health": health.to_dict(),
-            "cpu": collect_cpu(),
+            "cpu": _lazy("collect_cpu")(),
             "sqlite_dbs": dbs,
             "tmpfs": tmp_health,
             "findings": findings,
@@ -306,7 +427,7 @@ def _cmd_top(db_path: str, limit: int) -> tuple[dict[str, Any], list[str]]:
         return ({"items": [], "snapshot_id": None}, ["Run `siso-disk scan` first."])
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
     try:
-        snap_id = query_latest_snapshot_id(conn)
+        snap_id = _lazy("query_latest_snapshot_id")(conn)
         if snap_id is None:
             return ({"items": [], "snapshot_id": None}, ["Run `siso-disk scan` first."])
         rows = conn.execute(
@@ -334,12 +455,13 @@ def _cmd_top(db_path: str, limit: int) -> tuple[dict[str, Any], list[str]]:
 
 def _blame_whole_disk(conn: sqlite3.Connection, window_s: int, limit: int, policy: Policy | None) -> dict[str, Any] | None:
     """Every change in free space between two whole-disk surveys, or None without two of them."""
-    taken = surveys(conn)
+    taken = _lazy("surveys")(conn)
     if len(taken) < 2:
         return None
     last, last_ts = taken[-1]
     first, first_ts = next((row for row in reversed(taken) if row[1] <= last_ts - window_s), taken[0])
-    data = explain(rows_of(conn, first), rows_of(conn, last))
+    rows_fn = _lazy("rows_of")
+    data = _lazy("explain")(rows_fn(conn, first), rows_fn(conn, last))
     for row in data["deltas"]:
         row["level"] = policy.classify(row["path"])[0] if policy and row["kind"] == "folder" else row["kind"]
     shown, rest = data["deltas"][:limit], data["deltas"][limit:]
@@ -351,7 +473,7 @@ def _blame_whole_disk(conn: sqlite3.Connection, window_s: int, limit: int, polic
 def _cmd_blame(db_path: str, since: str, limit: int, policy: Policy | None = None) -> tuple[dict[str, Any], list[str]]:
     if not os.path.isfile(db_path):
         return ({"deltas": []}, ["Run `siso-disk scan` at least twice to track growth deltas."])
-    window_s = parse_duration_seconds(since)
+    window_s = _lazy("parse_duration_seconds")(since)
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
     try:
         whole = _blame_whole_disk(conn, window_s, limit, policy)
@@ -447,7 +569,7 @@ def _cmd_dirty(db_path: str) -> tuple[dict[str, Any], list[str]]:
         return ({"blockers": []}, ["Run `siso-disk scan` first."])
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
     try:
-        snap_id = query_latest_snapshot_id(conn)
+        snap_id = _lazy("query_latest_snapshot_id")(conn)
         if snap_id is None:
             return ({"blockers": []}, ["Run `siso-disk scan` first."])
         rows = conn.execute(
@@ -481,7 +603,8 @@ def _plan_scratch_tmp(policy: Policy | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     deadline = time.monotonic() + 2.0
     if policy is not None and policy.scratch_roots:
-        entries = discover_scratch_entries(policy)
+        entries = _lazy("discover_scratch_entries")(policy)
+        bounded_size = _lazy("_bounded_tree_size")
         cutoff = time.time() - policy.scratch_idle_days * 86400.0
         idle, size, trunc = 0, 0, False
         for e in entries:
@@ -492,7 +615,7 @@ def _plan_scratch_tmp(policy: Policy | None) -> dict[str, Any]:
                 continue
             idle += 1
             if os.path.isdir(e["path"]) and not os.path.islink(e["path"]):
-                b, _f, t = _bounded_tree_size(e["path"], deadline)
+                b, _f, t = bounded_size(e["path"], deadline)
                 size, trunc = size + b, trunc or t
         out["scratch"] = {"entries": len(entries), "idle_entries": idle, "bytes": size, "lower_bound": trunc,
                           "reclaimable": "proof-gated",
@@ -500,7 +623,7 @@ def _plan_scratch_tmp(policy: Policy | None) -> dict[str, Any]:
     else:
         out["scratch"] = {"entries": 0, "bytes": 0, "reclaimable": "proof-gated", "note": "no scratch_roots"}
     if policy is not None and policy.tmp_roots:
-        res = sweep_tmp(policy, None, apply=False, preview=True)
+        res = _lazy("sweep_tmp")(policy, None, apply=False, preview=True)
         out["tmp"] = {"candidates": res["reaped_count"], "bytes": res["reaped_bytes"], "held": res["held_count"],
                       "reclaimable": "proof-gated",
                       "note": "INV-25: owned, class + age gated, rescued or known blobs only; run `siso-disk tmp`"}
@@ -514,7 +637,7 @@ def _cmd_plan(db_path: str, policy: Policy | None = None, min_idle_hours: float 
         return ({"tiers": {}}, ["Run `siso-disk scan` first."])
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
     try:
-        snap_id = query_latest_snapshot_id(conn)
+        snap_id = _lazy("query_latest_snapshot_id")(conn)
         if snap_id is None:
             return ({"tiers": {}}, ["Run `siso-disk scan` first."])
         reg_rows = conn.execute(
@@ -534,7 +657,8 @@ def _cmd_plan(db_path: str, policy: Policy | None = None, min_idle_hours: float 
         conn.close()
     # Idle by worktree-scoped git activity only (INV-26): a sibling's fetch rewriting packed-refs is not activity.
     idle_cutoff_ns = int((time.time() - min_idle_hours * 3600.0) * 1e9)
-    idle = [(p, int(b)) for p, b in hib_rows if (worktree_activity_ns(p)[0] or idle_cutoff_ns + 1) <= idle_cutoff_ns]
+    wt_act = _lazy("worktree_activity_ns")
+    idle = [(p, int(b)) for p, b in hib_rows if (wt_act(p)[0] or idle_cutoff_ns + 1) <= idle_cutoff_ns]
     hib_row = (len(idle), sum(b for _, b in idle))
 
     _PLAN_TIER_META: dict[str, tuple[bool, str]] = {
@@ -660,7 +784,7 @@ def _print_slowest(summary: dict[str, Any]) -> None:
 
 
 def _burn_text(burn: dict[str, Any]) -> str:
-    return burn_text(burn)
+    return _lazy("burn_text")(burn)
 
 
 def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: int) -> None:
@@ -980,12 +1104,12 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             print(f"  7d host, root disk: {r['samples']} samples, {r['below_floor']} below floor  " +
                   " ".join(f"{k}={v}" for k, v in r["decisions"].items()))
     elif cmd == "usage":
-        for line in usage.lines(data):
+        for line in _lazy("usage").lines(data):
             print(line)
     elif cmd == "route":
-        print(router.format_route(data))
+        print(_lazy("router").format_route(data))
     elif cmd == "propose-policy":
-        print(propose.format_proposals(data))
+        print(_lazy("propose").format_proposals(data))
     elif cmd == "pressure":
         d = data.get("disk", {})
         m = data.get("memory", {})
@@ -993,7 +1117,7 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
         print(
             f"PRESSURE ({data.get('os')}/{data.get('engine')}) [{elapsed_ms}ms]: "
             f"free={format_bytes(d.get('free_bytes', 0))} | structural={format_bytes(d.get('free_structural_bytes', 0))} "
-            f"| RAM={format_memory_summary(m)} "
+            f"| RAM={_lazy('format_memory_summary')(m)} "
             f"| swap_on_disk={_size(m.get('swap_on_disk_bytes'))} | vm_alloc={_size(v.get('total_allocated_bytes'))}"
         )
         print(f"  {_cores(data['cpu'])}")
@@ -1025,9 +1149,10 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             print(data["html"])
         else:
             print(f"FLEET ({data.get('online_count', 0)}/{data.get('node_count', 0)} online) [{elapsed_ms}ms]:")
+            disp_nid = _lazy("display_node_id")
             for n in data.get("nodes", []):
                 hb = n.get("heartbeat")
-                nid = display_node_id(n) if n.get("canonical_id") else (hb.get("node", n.get("node", "?")) if hb else n.get("node", "?"))
+                nid = disp_nid(n) if n.get("canonical_id") else (hb.get("node", n.get("node", "?")) if hb else n.get("node", "?"))
                 if not hb:
                     state = ("LOCAL-ONLY" if n.get("status") == "local-only"
                              else "NOT ENROLLED" if n.get("status") == "not-enrolled"
@@ -1165,7 +1290,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", default=None, help="Path to local index.sqlite")
     parser.add_argument("--state-db", default=None, help="Path to local lease/intent state.sqlite")
     parser.add_argument("--json", action="store_true", default=False, help="Emit strict JSON envelope")
-    parser.add_argument("--version", action="version", version=f"siso-disk {VERSION}")
+    parser.add_argument("--version", action="version", version=f"siso-disk {_lazy('VERSION')}")
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", parents=[common], help="Storage and metadata health audit, with a one-second processor reading")
@@ -1382,7 +1507,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     budget = argparse.ArgumentParser(add_help=False)
     budget.add_argument("--task-class", help="Use a named local workload budget")
-    budget.add_argument("--profile", choices=sorted(GUARD_FLOOR_GIB), help="Default disk floor by role")
+    budget.add_argument("--profile", choices=_PROFILE_CHOICES, help="Default disk floor by role")
     budget.add_argument("--floor", type=float, help="Override disk floor in GiB")
     budget.add_argument("--jobs", type=int, default=1, help="Concurrent workers requested")
     budget.add_argument("--disk-gib", type=float, default=0, help="Peak incremental disk use per worker")
@@ -1473,8 +1598,10 @@ def build_parser() -> argparse.ArgumentParser:
 SURVEY_APART = sys.platform == "darwin"
 
 
-def survey_apart(args: argparse.Namespace, every_s: float = SNAPSHOT_EVERY_S) -> dict[str, Any]:
+def survey_apart(args: argparse.Namespace, every_s: float | None = None) -> dict[str, Any]:
     """Start the survey as a process of its own. One that is not due, or finds another at work, ends at once."""
+    if every_s is None:
+        every_s = _lazy("SNAPSHOT_EVERY_S")
     command = [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "siso-disk"),
                "guard", "--json", "--survey", str(every_s)]
     for flag, value in (("--policy", args.policy), ("--db", args.db), ("--state-db", args.state_db)):
@@ -1488,36 +1615,37 @@ def survey_apart(args: argparse.Namespace, every_s: float = SNAPSHOT_EVERY_S) ->
 
 def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db: str, hints: list[str]) -> dict[str, Any]:
     """One guard at a time. A second one sounds the alarm if it must and ends: on 24 Dec two waited for each other for two hours."""
-    profile = installed_profile()
-    floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
-    gib_bytes(floor)
-    store = LeaseStore(state_db)
-    lines = (int(floor * 1024**3), *alarm_lines(policy))
+    profile = _lazy("installed_profile")()
+    floor = _lazy("GUARD_FLOOR_GIB")[profile] if args.floor is None else args.floor
+    _lazy("gib_bytes")(floor)
+    store = _lazy("LeaseStore")(state_db)
+    lines = (int(floor * 1024**3), *_lazy("alarm_lines")(policy))
     # Clean first. The survey reads the whole disk, and on a crowded machine that once took over half an hour.
     # When free space falls under a line meanwhile, the survey stops and the guard starts over, so the alarm rings.
     # While finished copies are left, removing them comes before the survey. Deleting one can take minutes.
-    surveys, gone, did, urgent, left = 0, [], {}, False, 0
-    if args.apply and is_urgent(policy, detect_engine("/").fs_health("/").df_free_bytes, lines[0]):
-        full_speed()
-        free = detect_engine("/").fs_health("/").df_free_bytes
-        if free < ALARM_LAST[0]:  # programs fail within minutes here, and the clean-up may first wait for another one
-            sound_alarm(policy, store, free, holders_in_words(db_path, policy, store))
+    surveys_n, gone, did, urgent, left = 0, [], {}, False, 0
+    det_engine = _lazy("detect_engine")
+    if args.apply and _lazy("is_urgent")(policy, det_engine("/").fs_health("/").df_free_bytes, lines[0]):
+        _lazy("full_speed")()
+        free = det_engine("/").fs_health("/").df_free_bytes
+        if free < _lazy("ALARM_LAST")[0]:  # programs fail within minutes here, and the clean-up may first wait for another one
+            _lazy("sound_alarm")(policy, store, free, _lazy("holders_in_words")(db_path, policy, store))
     with contextlib.ExitStack() as alone:
         if args.apply:
             try:
-                alone.enter_context(run_lock(os.path.join(os.path.dirname(state_db), "guard.lock"), wait=False))
+                alone.enter_context(_lazy("run_lock")(os.path.join(os.path.dirname(state_db), "guard.lock"), wait=False))
             except BlockingIOError:
-                free = detect_engine("/").fs_health("/").df_free_bytes
+                free = det_engine("/").fs_health("/").df_free_bytes
                 return {"free_bytes": free, "floor_bytes": lines[0], "below_floor": free < lines[0], "action": "another-guard-is-at-work"}
         while True:
-            data = run_guard(
+            data = _lazy("run_guard")(
                 policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
                 index_db_path=db_path,
             )
             if args.apply:
-                left = detect_engine("/").fs_health("/").df_free_bytes
-                urgent = is_urgent(policy, left, lines[0])
-                data["alarm"] = sound_alarm(policy, store, left, holders_in_words(db_path, policy, store))
+                left = det_engine("/").fs_health("/").df_free_bytes
+                urgent = _lazy("is_urgent")(policy, left, lines[0])
+                data["alarm"] = _lazy("sound_alarm")(policy, store, left, _lazy("holders_in_words")(db_path, policy, store))
             found = data.get("finished") or {}
             now = found.get("removed", [])
             gone += now
@@ -1525,13 +1653,13 @@ def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db:
             if args.apply and data.get("below_floor") and found.get("stopped") and now:
                 continue
             # Below the alarm's line cleaning comes first, and a survey of some hours ago says enough.
-            rare = {"every_s": URGENT_SURVEY_S} if urgent else {"every_s": ROOMY_S} if is_roomy(policy, left, lines[0]) else {}
+            rare = {"every_s": _lazy("URGENT_SURVEY_S")} if urgent else {"every_s": _lazy("ROOMY_S")} if _lazy("is_roomy")(policy, left, lines[0]) else {}
             if args.apply and SURVEY_APART:
                 snapshot = survey_apart(args, **rare)
                 break
-            snapshot = refresh_snapshot(policy, db_path, lines=lines, **rare) if args.apply else {"taken": False}
-            surveys += 1
-            if surveys == 3 or not snapshot.get("space_fell"):
+            snapshot = _lazy("refresh_snapshot")(policy, db_path, lines=lines, **rare) if args.apply else {"taken": False}
+            surveys_n += 1
+            if surveys_n == 3 or not snapshot.get("space_fell"):
                 break
         data.update(did)  # the last round often has nothing due: what the earlier ones did belongs in the report
         if "finished" in did:
@@ -1539,18 +1667,18 @@ def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db:
         if "autopilot" in did:
             data["action"] = "escalated-autopilot"
         if snapshot["taken"]:
-            data["big_folders"] = report_big_folders(db_path, policy, store)
+            data["big_folders"] = _lazy("report_big_folders")(db_path, policy, store)
         data["snapshot"] = snapshot
         if args.apply:
-            data["digest"] = send_digest(policy, store, *(  # beside the lease database, so a trial run never marks the machine's own list as told
+            data["digest"] = _lazy("send_digest")(policy, store, *(  # beside the lease database, so a trial run never marks the machine's own list as told
                 os.path.join(os.path.dirname(store.db_path), name) for name in ("issues.jsonl", "autopilot-runs.jsonl")))
         if snapshot.get("error"):
             hints.append(f"No snapshot this time: {snapshot['error']}")
         # An external scan owns the index, so the installer omits the built-in scan + heartbeat pair.
         # Use the existing hourly guard even during cooldown.
-        if args.apply and profile == "mac-server" and external_scan(os.path.expanduser("~")):
+        if args.apply and profile == "mac-server" and _lazy("external_scan")(os.path.expanduser("~")):
             try:
-                hb = build_heartbeat(policy, role=profile, floor_gb=floor, index_db_path=db_path)
+                hb = _lazy("build_heartbeat")(policy, role=profile, floor_gb=floor, index_db_path=db_path)
                 data["heartbeat_ts"] = hb["ts"]
             except (OSError, ValueError, sqlite3.Error):
                 data["heartbeat_error"] = "unavailable"
@@ -1565,14 +1693,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        policy = Policy.load(args.policy)
+        policy = _lazy("Policy").load(args.policy)
     except (ValueError, OSError):
         if args.command != "heartbeat":
             print("REFUSED: invalid policy")
         return 2
     db_path = args.db or default_state_db()
     state_db = args.state_db or default_lease_db()
-    init_db(db_path).close() if args.command == "scan" else None
+    _lazy("init_db")(db_path).close() if args.command == "scan" else None
 
     try:
         hints: list[str] = []
@@ -1590,7 +1718,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "doctor":
             data, hints = _cmd_doctor(policy, db_path)
         elif args.command == "scan":
-            data = run_scan(
+            data = _lazy("run_scan")(
                 policy,
                 db_path=db_path,
                 budget_per_region_s=args.budget,
@@ -1608,34 +1736,35 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "plan":
             data, hints = _cmd_plan(db_path, policy=policy, min_idle_hours=args.min_idle_hours)
         elif args.command == "scratch":
-            store = LeaseStore(state_db)
+            store = _lazy("LeaseStore")(state_db)
             if getattr(args, "scratch_cmd", None) == "adopt":
-                with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-                    data = adopt_scratch(args.path, policy, store, archive=args.archive)
+                with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                    data = _lazy("adopt_scratch")(args.path, policy, store, archive=args.archive)
             else:
                 if args.apply and policy.policy_source == "builtin-default":
-                    raise SafetyRefusal("refused scratch --apply without an explicit policy.json", 2)
-                with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
-                    data = sweep_scratch(policy, store, apply=args.apply, max_entries=args.max_entries)
+                    raise _lazy("SafetyRefusal")("refused scratch --apply without an explicit policy.json", 2)
+                with (_lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
+                    data = _lazy("sweep_scratch")(policy, store, apply=args.apply, max_entries=args.max_entries)
         elif args.command == "tmp":
             if args.apply and policy.policy_source == "builtin-default":
-                raise SafetyRefusal("refused tmp --apply without an explicit policy.json", 2)
-            store = LeaseStore(state_db)
-            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
-                browser_reap = reap_orphaned_headless_browsers(store=store, min_age_s=600, dry_run=not args.apply)
-                data = sweep_tmp(policy, store, apply=args.apply, pressure=args.pressure)
+                raise _lazy("SafetyRefusal")("refused tmp --apply without an explicit policy.json", 2)
+            store = _lazy("LeaseStore")(state_db)
+            with (_lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
+                browser_reap = _lazy("reap_orphaned_headless_browsers")(store=store, min_age_s=600, dry_run=not args.apply)
+                data = _lazy("sweep_tmp")(policy, store, apply=args.apply, pressure=args.pressure)
             if browser_reap["detected_count"] > 0:
                 data["orphaned_browsers"] = browser_reap
             data["health"] = []
+            th_fn = _lazy("tmpfs_health")
             for tp in policy.tmp_roots:
                 try:
-                    data["health"].append(tmpfs_health(tp))
+                    data["health"].append(th_fn(tp))
                 except OSError:
                     continue
             if not policy.tmp_roots:
                 hints.append("No tmp_roots in policy: nothing is swept. Add them (see install-agent template).")
         elif args.command == "lease":
-            store = LeaseStore(state_db)
+            store = _lazy("LeaseStore")(state_db)
             if args.lease_cmd == "acquire":
                 data = store.acquire(
                     args.path, args.owner_kind, args.owner_id, args.ttl, args.tenant, pid=args.pid
@@ -1649,57 +1778,58 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 return 2
         elif args.command == "hibernate":
-            store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-                data = hibernate_worktree(args.path, policy, store, tenant=args.tenant, dry_run=args.dry_run)
+            store = _lazy("LeaseStore")(state_db)
+            with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = _lazy("hibernate_worktree")(args.path, policy, store, tenant=args.tenant, dry_run=args.dry_run)
         elif args.command == "quarantine":
-            store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-                data = quarantine_worktree(args.path, policy, store, tenant=args.tenant, hold_seconds=args.hold_seconds)
+            store = _lazy("LeaseStore")(state_db)
+            with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = _lazy("quarantine_worktree")(args.path, policy, store, tenant=args.tenant, hold_seconds=args.hold_seconds)
         elif args.command == "undo":
-            store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            store = _lazy("LeaseStore")(state_db)
+            with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
                 intent = store.get_intent(args.op_id) or {}
-                bring_back = finished.bring_back if intent.get("action") == finished.ACTION else undo_quarantine
+                fin_mod = _lazy("finished")
+                bring_back = fin_mod.bring_back if intent.get("action") == fin_mod.ACTION else _lazy("undo_quarantine")
                 data = bring_back(args.op_id, store)
         elif args.command == "purge":
-            store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-                data = purge_quarantine(args.op_id, store, policy=policy)
+            store = _lazy("LeaseStore")(state_db)
+            with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = _lazy("purge_quarantine")(args.op_id, store, policy=policy)
         elif args.command == "reconcile":
-            store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+            store = _lazy("LeaseStore")(state_db)
+            with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
                 data = {"reconciled": store.reconcile_crashed_intents(min_age_s=args.min_age)}
         elif args.command == "release-manifest":
-            data = release.manifest()
+            data = _lazy("release").manifest()
             if args.json:
                 print(json.dumps(data, sort_keys=True, separators=(",", ":")))
                 return 0
         elif args.command == "fingerprint":
-            data = fingerprint.fingerprint(policy, args.path, state_db)
+            data = _lazy("fingerprint").fingerprint(policy, args.path, state_db)
         elif args.command == "learn":
-            data = telemetry.learn(policy.tenant, args.apply, state_db=state_db)
+            data = _lazy("telemetry").learn(policy.tenant, args.apply, state_db=state_db)
         elif args.command == "move-guard":
             from disk_os import move_guard
             verdict = move_guard.check(args.path)
             data = verdict.as_dict()
             code = 0 if verdict.ok else 4
         elif args.command == "offload":
-            store = LeaseStore(state_db)
-            with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-                data = tiering.offload(args.path, policy, store, args.apply)
+            store = _lazy("LeaseStore")(state_db)
+            with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                data = _lazy("tiering").offload(args.path, policy, store, args.apply)
         elif args.command == "preserve":
             tenant = args.tenant or policy.tenant
             if tenant == "default":
                 from disk_os.scratch import house_for_path, house_label
                 tenant = house_label(house_for_path(os.path.realpath(args.path)))
-            data = preserve(args.path, policy, LeaseStore(state_db), tenant, args.include)
+            data = _lazy("preserve")(args.path, policy, _lazy("LeaseStore")(state_db), tenant, args.include)
         elif args.command == "archive-ref":
-            store = LeaseStore(state_db)
-            data = archive_git_ref(args.path, store, tenant=args.tenant, remote=args.remote, slug=args.slug, policy=policy)
+            store = _lazy("LeaseStore")(state_db)
+            data = _lazy("archive_git_ref")(args.path, store, tenant=args.tenant, remote=args.remote, slug=args.slug, policy=policy)
         elif args.command == "autopilot":
-            store = LeaseStore(state_db)
-            data = run_autopilot(
+            store = _lazy("LeaseStore")(state_db)
+            data = _lazy("run_autopilot")(
                 policy,
                 store,
                 apply=args.apply,
@@ -1711,85 +1841,88 @@ def main(argv: list[str] | None = None) -> int:
                 file_issues=not args.no_issues,
                 git_garbage_age_hours=args.git_garbage_age_hours,
                 dedupe_budget_s=args.dedupe_budget,
-                floor_bytes=int(GUARD_FLOOR_GIB[installed_profile()] * 1024**3),
+                floor_bytes=int(_lazy("GUARD_FLOOR_GIB")[_lazy("installed_profile")()] * 1024**3),
             )
         elif args.command == "guard" and args.survey is not None:
-            data = {"snapshot": refresh_snapshot(policy, db_path, every_s=args.survey)}
+            data = {"snapshot": _lazy("refresh_snapshot")(policy, db_path, every_s=args.survey)}
             if data["snapshot"]["taken"]:
-                data["big_folders"] = report_big_folders(db_path, policy, LeaseStore(state_db))
+                data["big_folders"] = _lazy("report_big_folders")(db_path, policy, _lazy("LeaseStore")(state_db))
         elif args.command == "guard":
             data = _cmd_guard(args, policy, db_path, state_db, hints)
         elif args.command == "unique":
-            data = unique_usage(
+            data = _lazy("unique_usage")(
                 args.roots, depth=args.depth, min_bytes=args.min_kib * 1024, budget_s=args.budget
             )
             data["regions"] = data["regions"][: args.limit]
         elif args.command == "dedupe":
-            store = LeaseStore(state_db)
+            store = _lazy("LeaseStore")(state_db)
             lock = os.path.join(os.path.dirname(store.db_path), "run.lock")
-            free_before = detect_engine("/").fs_health("/").df_free_bytes
+            det_engine = _lazy("detect_engine")
+            free_before = det_engine("/").fs_health("/").df_free_bytes
             if args.apply and policy.policy_source == "builtin-default":
-                raise SafetyRefusal("refused dedupe --apply without an explicit policy.json", 2)
-            with (run_lock(lock) if args.apply else contextlib.nullcontext()):
+                raise _lazy("SafetyRefusal")("refused dedupe --apply without an explicit policy.json", 2)
+            with (_lazy("run_lock")(lock) if args.apply else contextlib.nullcontext()):
                 if args.members:
-                    data = dedupe_group(
+                    data = _lazy("dedupe_group")(
                         args.members, policy, dep_dirs=tuple(args.dirs), apply=args.apply,
                         min_bytes=args.min_kib * 1024, budget_s=args.budget,
                     )
                 else:
-                    data = dedupe_policy_groups(policy, apply=args.apply, budget_s=args.budget)
-            data["free_delta_bytes"] = detect_engine("/").fs_health("/").df_free_bytes - free_before
+                    data = _lazy("dedupe_policy_groups")(policy, apply=args.apply, budget_s=args.budget)
+            data["free_delta_bytes"] = det_engine("/").fs_health("/").df_free_bytes - free_before
         elif args.command == "save":
-            data = save_unsaved(policy, LeaseStore(state_db), args.apply)
+            data = _lazy("save_unsaved")(policy, _lazy("LeaseStore")(state_db), args.apply)
             if not data["enabled"]:
                 hints.append("Set `saved_hours` under `finished_copies` in the policy to switch this on.")
         elif args.command == "share":
+            sh_mod = _lazy("share")
             if args.hook:
-                data = {"hook": share.hook(args.hook == "on")
+                data = {"hook": sh_mod.hook(args.hook == "on")
                         or "Git calls nothing after a checkout."}
             else:
-                free_before = detect_engine("/").fs_health("/").df_free_bytes
-                data = (share.anywhere(policy, args.apply, args.budget) if args.anywhere else
-                        share.sweep(policy, LeaseStore(state_db), args.apply, only=args.paths, budget_s=args.budget))
-                data["free_delta_bytes"] = detect_engine("/").fs_health("/").df_free_bytes - free_before
+                det_engine = _lazy("detect_engine")
+                free_before = det_engine("/").fs_health("/").df_free_bytes
+                data = (sh_mod.anywhere(policy, args.apply, args.budget) if args.anywhere else
+                        sh_mod.sweep(policy, _lazy("LeaseStore")(state_db), args.apply, only=args.paths, budget_s=args.budget))
+                data["free_delta_bytes"] = det_engine("/").fs_health("/").df_free_bytes - free_before
                 if data.get("off"):
                     hints.append(f"Set `share.{'folders' if args.anywhere else 'roots'}` in the policy to switch this on.")
         elif args.command == "finished":
-            store = LeaseStore(state_db)
-            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
-                data = sweep_finished(policy, store, args.apply)
+            store = _lazy("LeaseStore")(state_db)
+            with (_lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
+                data = _lazy("sweep_finished")(policy, store, args.apply)
             if not data["enabled"]:
                 hints.append("Set `finished_copies` in the policy to switch this on.")
         elif args.command == "git-garbage":
-            store = LeaseStore(state_db)
+            store = _lazy("LeaseStore")(state_db)
             if args.apply and policy.policy_source == "builtin-default":
-                raise SafetyRefusal("refused git-garbage --apply without an explicit policy.json", 2)
-            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
-                data = prune_git_garbage(policy, store, min_age_hours=args.min_age_hours, dry_run=not args.apply)
-                data["packs"] = merge_small_packs(policy, store, dry_run=not args.apply)
-                data["thin"] = thin_clones(policy, store, dry_run=not args.apply)
+                raise _lazy("SafetyRefusal")("refused git-garbage --apply without an explicit policy.json", 2)
+            with (_lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
+                data = _lazy("prune_git_garbage")(policy, store, min_age_hours=args.min_age_hours, dry_run=not args.apply)
+                data["packs"] = _lazy("merge_small_packs")(policy, store, dry_run=not args.apply)
+                data["thin"] = _lazy("thin_clones")(policy, store, dry_run=not args.apply)
         elif args.command == "compress":
-            store = LeaseStore(state_db)
-            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
-                data = compress_folders(policy, store, dry_run=not args.apply)
+            store = _lazy("LeaseStore")(state_db)
+            with (_lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
+                data = _lazy("compress_folders")(policy, store, dry_run=not args.apply)
             if not policy.compress_folders:
                 hints.append("Name folders of installed programs in the policy's `compress_folders` to switch this on.")
         elif args.command == "duplicate-repos":
             if args.apply and policy.policy_source == "builtin-default":
-                raise SafetyRefusal("refused duplicate-repos --apply without an explicit policy.json", 2)
+                raise _lazy("SafetyRefusal")("refused duplicate-repos --apply without an explicit policy.json", 2)
             if args.apply:
-                store = LeaseStore(state_db)
-                with run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")):
-                    data = audit_duplicate_repos(policy, apply=True)
+                store = _lazy("LeaseStore")(state_db)
+                with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                    data = _lazy("audit_duplicate_repos")(policy, apply=True)
             else:
-                data = audit_duplicate_repos(policy)
+                data = _lazy("audit_duplicate_repos")(policy)
         elif args.command == "optimize-audit":
-            data = optimize_audit(policy, usage_folder=os.path.dirname(LeaseStore(state_db).db_path))
+            data = _lazy("optimize_audit")(policy, usage_folder=os.path.dirname(_lazy("LeaseStore")(state_db).db_path))
         elif args.command == "issue":
             if args.issue_cmd == "list":
-                data = {"issues": list_issues(status=args.status, scope=args.scope)}
+                data = {"issues": _lazy("list_issues")(status=args.status, scope=args.scope)}
             elif args.issue_cmd == "open":
-                data = open_or_bump_issue(
+                data = _lazy("open_or_bump_issue")(
                     title=args.title,
                     severity=args.severity,
                     category=args.category,
@@ -1798,20 +1931,20 @@ def main(argv: list[str] | None = None) -> int:
                     recommended_fix=args.fix,
                 )
             elif args.issue_cmd == "solve":
-                data = solve_issue(args.issue_id, args.resolution, proof=args.proof, regression_test=args.test)
+                data = _lazy("solve_issue")(args.issue_id, args.resolution, proof=args.proof, regression_test=args.test)
             else:
                 return 2
         elif args.command == "task":
             if args.task_cmd == "list":
-                data = {"tasks": list_tasks(status=args.status)}
+                data = {"tasks": _lazy("list_tasks")(status=args.status)}
             elif args.task_cmd == "add":
-                data = add_task(args.title, priority=args.priority, category=args.category, acceptance=args.acceptance)
+                data = _lazy("add_task")(args.title, priority=args.priority, category=args.category, acceptance=args.acceptance)
             elif args.task_cmd == "done":
-                data = complete_task(args.task_id, proof=args.proof)
+                data = _lazy("complete_task")(args.task_id, proof=args.proof)
             else:
                 return 2
         elif args.command == "install-agent":
-            data = install_agent(
+            data = _lazy("install_agent")(
                 args.profile,
                 home_dir=args.home,
                 enable_schedulers=not args.no_enable,
@@ -1822,7 +1955,7 @@ def main(argv: list[str] | None = None) -> int:
                 refresh_units=args.refresh_units,
             )
         elif args.command == "clone-deps":
-            data = clone_deps(
+            data = _lazy("clone_deps")(
                 args.src,
                 args.dst,
                 target=args.target,
@@ -1830,76 +1963,80 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
         elif args.command == "compact-sqlite":
-            store = LeaseStore(state_db) if args.apply else None
-            data = compact_sqlite(args.path, policy=policy, store=store, apply=args.apply, tenant=args.tenant)
+            store = _lazy("LeaseStore")(state_db) if args.apply else None
+            data = _lazy("compact_sqlite")(args.path, policy=policy, store=store, apply=args.apply, tenant=args.tenant)
         elif args.command in ("capacity", "run"):
-            profile = args.profile or installed_profile()
-            floor = GUARD_FLOOR_GIB[profile] if args.floor is None else args.floor
-            disk, ram = gib_bytes(args.disk_gib), gib_bytes(args.ram_gib)
-            millicores = 0 if args.cores is None else thousandths(args.cores)
+            profile = args.profile or _lazy("installed_profile")()
+            floor = _lazy("GUARD_FLOOR_GIB")[profile] if args.floor is None else args.floor
+            gb_fn = _lazy("gib_bytes")
+            th_fn = _lazy("thousandths")
+            disk, ram = gb_fn(args.disk_gib), gb_fn(args.ram_gib)
+            millicores = 0 if args.cores is None else th_fn(args.cores)
             key = None
             if args.task_class or getattr(args, "track", False):
+                tel_mod = _lazy("telemetry")
                 task = args.task_class or (os.path.basename(args.argv[1]) if len(args.argv) > 1 else "default")
-                key = telemetry.workload_key(policy.tenant, profile, args.path, task)
-                budgets = telemetry.learned(key, state_db)
+                key = tel_mod.workload_key(policy.tenant, profile, args.path, task)
+                budgets = tel_mod.learned(key, state_db)
                 if budgets:
-                    disk = max(disk, math.ceil(budgets[0] * telemetry.MIB))
-                    ram = max(ram, math.ceil(budgets[1] * telemetry.MIB))
+                    disk = max(disk, math.ceil(budgets[0] * tel_mod.MIB))
+                    ram = max(ram, math.ceil(budgets[1] * tel_mod.MIB))
                 if args.task_class and args.cores is None:
-                    cores = telemetry.recent(key, state_db)[0]
-                    millicores = thousandths(cores) if cores else 0
-            job = Workload(args.jobs, disk, ram, gib_bytes(floor), millicores)
+                    cores = tel_mod.recent(key, state_db)[0]
+                    millicores = th_fn(cores) if cores else 0
+            job = _lazy("Workload")(args.jobs, disk, ram, gb_fn(floor), millicores)
             if args.command == "run":
                 if args.json or args.argv[:1] != ["--"]:
                     raise ValueError("run requires -- COMMAND and passes through command output without --json")
-                return run_budgeted(job, args.path, args.argv[1:], track_key=key if args.track else None, state_db=state_db)
-            data = capacity(job, args.path, args.replay, sample_cpu=not args.no_cpu)
+                return _lazy("run_budgeted")(job, args.path, args.argv[1:], track_key=key if args.track else None, state_db=state_db)
+            data = _lazy("capacity")(job, args.path, args.replay, sample_cpu=not args.no_cpu)
             if data["decision"] != "ready":
                 code = 3
                 hints.append("Reduce concurrency or defer and recheck. Inspect pressure for RAM and processors, and blame for disk growth.")
         elif args.command == "usage":
-            usage_folder = os.path.dirname(LeaseStore(state_db).db_path)
+            usage_folder = os.path.dirname(_lazy("LeaseStore")(state_db).db_path)
+            u_mod = _lazy("usage")
             if args.take_burst:
-                row = usage.take_burst(usage_folder)
+                row = u_mod.take_burst(usage_folder)
                 data = {"reading": row, "source": "burst"}
                 if args.json:
                     print(dump_json_envelope(True, int((time.monotonic() - t0) * 1000), data, hints))
                     return 0
                 print("burst sample recorded" if row else "burst baseline saved (second sample needed)")
                 return 0
-            data = usage.burst_summary(usage_folder, args.hours) if args.burst else usage.summary(usage_folder, args.hours)
+            data = u_mod.burst_summary(usage_folder, args.hours) if args.burst else u_mod.summary(usage_folder, args.hours)
             data["jobs"] = data["jobs"][:args.limit]
         elif args.command == "route":
-            store = LeaseStore(state_db)
-            fl = collect_fleet(policy, store=store, fleet_config_path=args.config)
-            data = router.route(
+            store = _lazy("LeaseStore")(state_db)
+            fl = _lazy("collect_fleet")(policy, store=store, fleet_config_path=args.config)
+            data = _lazy("router").route(
                 policy,
                 need=args.need,
                 fleet_config_path=args.config,
                 fleet_data=fl,
-                local_pressure=collect_pressure(),
+                local_pressure=_lazy("collect_pressure")(),
                 ci_hold_path=args.ci_hold_file,
                 ci_command=args.ci_command,
             )
             if data["decision"] == "wait":
                 code = 3
         elif args.command == "propose-policy":
-            usage_folder = os.path.dirname(LeaseStore(state_db).db_path)
-            idle_ram = usage.idle_ram_hogs(usage_folder)
-            data = propose.propose_policy(
+            usage_folder = os.path.dirname(_lazy("LeaseStore")(state_db).db_path)
+            idle_ram = _lazy("usage").idle_ram_hogs(usage_folder)
+            data = _lazy("propose").propose_policy(
                 policy,
-                issues=list_issues(status="all", scope="local"),
+                issues=_lazy("list_issues")(status="all", scope="local"),
                 idle_ram_findings=idle_ram,
             )
         elif args.command == "pressure":
-            data = collect_pressure(deep=args.deep)
+            data = _lazy("collect_pressure")(deep=args.deep)
         elif args.command == "heartbeat":
             if args.floor is not None:
-                gib_bytes(args.floor)
-            data = build_heartbeat(
+                _lazy("gib_bytes")(args.floor)
+            data = _lazy("build_heartbeat")(
                 policy,
                 node_id=args.node,
-                role=args.role or installed_profile(),
+                role=args.role or _lazy("installed_profile")(),
                 floor_gb=args.floor,
                 record_history=not args.no_record,
                 strict_numeric=args.strict_numeric,
@@ -1928,18 +2065,18 @@ def main(argv: list[str] | None = None) -> int:
                         for fn in sorted(os.listdir(fleet_dir)):
                             if fn.endswith(".jsonl"):
                                 sources.append((os.path.splitext(fn)[0], os.path.join(fleet_dir, fn)))
-                data = rollup_fleet_patterns(sources)
+                data = _lazy("rollup_fleet_patterns")(sources)
                 if args.out:
                     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
                     with open(args.out, "w", encoding="utf-8") as fh:
                         json.dump(data, fh, indent=2, sort_keys=True)
             else:
-                store = LeaseStore(state_db)
-                fl = collect_fleet(policy, store=store, fleet_config_path=args.config)
+                store = _lazy("LeaseStore")(state_db)
+                fl = _lazy("collect_fleet")(policy, store=store, fleet_config_path=args.config)
                 if args.notify_below:
-                    hints += notify_low_disks(fl, args.notify_below, node_labels(args.config), default_notice_path(), time.time())
+                    hints += _lazy("notify_low_disks")(fl, args.notify_below, _lazy("node_labels")(args.config), _lazy("default_notice_path")(), time.time())
                 if args.html:
-                    rendered = render_fleet_html(fl)
+                    rendered = _lazy("render_fleet_html")(fl)
                     if args.out:
                         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
                         with open(args.out, "w", encoding="utf-8") as fh:
@@ -1950,13 +2087,16 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     data = fl
         elif args.command == "fast-audit":
-            res = native_fast.native_fast_audit(extra_roots=args.roots)
+            nf = _lazy("native_fast")
+            fa_fn = getattr(nf, "native_fast_audit", None)
+            res = fa_fn(extra_roots=args.roots) if callable(fa_fn) else None
             if res is None:
-                raise FsOpError("native C11 engine unavailable (no C compiler or build failed)", 2)
+                res = _lazy("atlas_mod").python_fast_audit_cli(policy, extra_roots=args.roots)
             data = res
         elif args.command == "atlas":
-            store = LeaseStore(state_db)
-            data = atlas_mod.generate_atlas(
+            store = _lazy("LeaseStore")(state_db)
+            atl_mod = _lazy("atlas_mod")
+            data = atl_mod.generate_atlas(
                 policy,
                 store=store,
                 use_native=not args.no_native,
@@ -1966,11 +2106,12 @@ def main(argv: list[str] | None = None) -> int:
                 walk_root=args.walk_root,
             )
             if args.brief:
-                cd = core_reset.compute_core_diff(policy, atlas=data, store=store)
-                data["brief"] = atlas_mod.format_brief(data, cd)
+                cd = _lazy("core_reset").compute_core_diff(policy, atlas=data, store=store)
+                data["brief"] = atl_mod.format_brief(data, cd)
         elif args.command == "brief":
-            store = LeaseStore(state_db)
-            atl = atlas_mod.generate_atlas(
+            store = _lazy("LeaseStore")(state_db)
+            atl_mod = _lazy("atlas_mod")
+            atl = atl_mod.generate_atlas(
                 policy,
                 store=store,
                 use_native=not args.no_native,
@@ -1979,8 +2120,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_walk=not args.no_walk,
                 walk_root=args.walk_root,
             )
-            cd = core_reset.compute_core_diff(policy, atlas=atl, store=store)
-            brief_text = atlas_mod.format_brief(atl, cd)
+            cd = _lazy("core_reset").compute_core_diff(policy, atlas=atl, store=store)
+            brief_text = atl_mod.format_brief(atl, cd)
             data = {
                 "schema": "disk-os.brief.v4",
                 "role": atl.get("role"),
@@ -1990,46 +2131,62 @@ def main(argv: list[str] | None = None) -> int:
                 "files": atl.get("files"),
             }
         elif args.command == "core-diff":
-            store = LeaseStore(state_db)
-            atl = atlas_mod.generate_atlas(
+            store = _lazy("LeaseStore")(state_db)
+            atl = _lazy("atlas_mod").generate_atlas(
                 policy,
                 store=store,
                 use_native=not args.no_native,
                 write_files=False,
                 include_walk=not args.no_walk,
             )
-            data = core_reset.compute_core_diff(policy, atlas=atl, store=store)
+            data = _lazy("core_reset").compute_core_diff(policy, atlas=atl, store=store)
         elif args.command == "reset-to-core":
             if args.apply and policy.policy_source == "builtin-default":
-                raise SafetyRefusal("refused reset-to-core --apply without an explicit policy.json", 2)
-            store = LeaseStore(state_db)
-            with (run_lock(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
-                atl = atlas_mod.generate_atlas(
+                raise _lazy("SafetyRefusal")("refused reset-to-core --apply without an explicit policy.json", 2)
+            store = _lazy("LeaseStore")(state_db)
+            # Keep read-only planning (atlas + core-diff) outside run_lock so it never blocks behind guard.
+            atl = _lazy("atlas_mod").generate_atlas(
+                policy,
+                store=store,
+                use_native=not args.no_native,
+                write_files=False,
+                include_walk=not args.no_walk,
+            )
+            cr_mod = _lazy("core_reset")
+            diff = cr_mod.compute_core_diff(policy, atlas=atl, store=store)
+            if args.apply:
+                with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
+                    data = cr_mod.reset_to_core(
+                        policy,
+                        store=store,
+                        apply=True,
+                        tier=args.tier,
+                        max_actions=args.max_actions,
+                        atlas=atl,
+                        diff=diff,
+                    )
+            else:
+                data = cr_mod.reset_to_core(
                     policy,
                     store=store,
-                    use_native=not args.no_native,
-                    write_files=False,
-                    include_walk=not args.no_walk,
-                )
-                data = core_reset.reset_to_core(
-                    policy,
-                    store=store,
-                    apply=args.apply,
+                    apply=False,
                     tier=args.tier,
                     max_actions=args.max_actions,
                     atlas=atl,
+                    diff=diff,
                 )
         else:
             return 2
         if measured and measures[args.command] in data:
             after = os.statvfs(target)
             delta = after.f_frsize * after.f_bavail - before.f_frsize * before.f_bavail
-            data.update(telemetry.disposition(policy.tenant, args.command, target,
+            data.update(_lazy("telemetry").disposition(policy.tenant, args.command, target,
                         data[measures[args.command]], 0, delta, state_db))
-    except (SafetyRefusal, LeaseError, ArchiveError, FsOpError, KeyError, ValueError, OSError,
-            sqlite3.Error, subprocess.SubprocessError) as exc:
+    except Exception as exc:
+        if not isinstance(exc, _handled_exceptions()):
+            raise
         if args.command == "heartbeat" and (args.strict_numeric or
-                LOCAL_ONLY in (args.role, installed_profile(), policy.profile)):
+                LOCAL_ONLY in (args.role, _lazy("installed_profile")(), policy.profile)):
             return 2
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         code = getattr(exc, "exit_code", 2)

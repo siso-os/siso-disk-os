@@ -203,6 +203,12 @@ _TEST_LOOP_HINTS = ("/tmp/", "/var/tmp/", "test", "fixture", "btrfs-", "siso-", 
 # ---------------------------------------------------------------------------
 
 def _load_native_fast() -> Any | None:
+    if (
+        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
+        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
+    ):
+        return None
     try:
         from disk_os import native_fast  # type: ignore[import-not-found]
         return native_fast
@@ -774,7 +780,7 @@ def _probe_leaked_loops_linux() -> list[dict[str, Any]]:
     return leaked
 
 
-def _probe_pnpm_stores(home: str, policy: Policy, deadline: float) -> list[dict[str, Any]]:
+def _probe_pnpm_stores(home: str, policy: Policy, deadline: float, *, include_walk: bool = True) -> list[dict[str, Any]]:
     """Detect pnpm store roots and check for multiple version subdirs (e.g. v3 + v10)."""
     candidates: list[str] = []
     for p in (
@@ -803,7 +809,10 @@ def _probe_pnpm_stores(home: str, policy: Policy, deadline: float) -> list[dict[
                     st = e.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                sz, files, trunc = scanner._bounded_tree_size(e.path, min(deadline, time.monotonic() + 1.5))
+                if include_walk:
+                    sz, files, trunc = scanner._bounded_tree_size(e.path, min(deadline, time.monotonic() + 1.5))
+                else:
+                    sz, files, trunc = 0, 0, False
                 ver_num = int(e.name[1:])
                 versions.append({
                     "version": e.name,
@@ -877,7 +886,7 @@ def _probe_vm_images(roots: list[str], deadline: float) -> list[dict[str, Any]]:
     return sorted(found.values(), key=lambda x: x["allocated_bytes"], reverse=True)
 
 
-def _probe_chrome_codesign_clones() -> list[dict[str, Any]]:
+def _probe_chrome_codesign_clones(*, include_walk: bool = True) -> list[dict[str, Any]]:
     """Read-only probe of Chrome code_sign_clone directories (never mutates)."""
     roots = list(fleet._darwin_chrome_code_sign_clone_dir())
     if sys.platform == "linux":
@@ -899,7 +908,10 @@ def _probe_chrome_codesign_clones() -> list[dict[str, Any]]:
                 except OSError:
                     continue
                 live = reapers.clone_belongs_to_live_browser(st, starts) if sys.platform == "darwin" else False
-                sz, files, _ = scanner._bounded_tree_size(e.path, deadline)
+                if include_walk:
+                    sz, files, _ = scanner._bounded_tree_size(e.path, deadline)
+                else:
+                    sz, files = 0, 0
                 out.append({
                     "root": root,
                     "path": e.path,
@@ -972,14 +984,21 @@ def _probe_tmp_counts(policy: Policy) -> list[dict[str, Any]]:
     return out
 
 
-def _python_fast_audit(policy: Policy, home: str, extra_roots: list[str] | None = None, timeout_s: float = 10.0) -> dict[str, Any]:
+def _python_fast_audit(
+    policy: Policy,
+    home: str,
+    extra_roots: list[str] | None = None,
+    timeout_s: float = 10.0,
+    *,
+    include_walk: bool = True,
+) -> dict[str, Any]:
     """Pure-Python fast system audit fallback."""
     t0 = time.monotonic()
     deadline = t0 + max(1.0, timeout_s)
     tmp_mounts = _probe_tmp_counts(policy)
     tmpfs = [m for m in tmp_mounts if m.get("fstype") == "tmpfs"]
     leaked_loops = _probe_leaked_loops_linux()
-    pnpm_stores = _probe_pnpm_stores(home, policy, min(deadline, t0 + 3.0))
+    pnpm_stores = _probe_pnpm_stores(home, policy, min(deadline, t0 + 3.0), include_walk=include_walk)
 
     vm_roots: list[str] = []
     for r in (
@@ -995,7 +1014,7 @@ def _python_fast_audit(policy: Policy, home: str, extra_roots: list[str] | None 
             if rp not in vm_roots:
                 vm_roots.append(rp)
     vm_images = _probe_vm_images(vm_roots, min(deadline, t0 + 3.0))
-    chrome_clones = _probe_chrome_codesign_clones()
+    chrome_clones = _probe_chrome_codesign_clones(include_walk=include_walk)
     swap = _probe_swap()
     return {
         "source": "python-fallback",
@@ -1009,6 +1028,27 @@ def _python_fast_audit(policy: Policy, home: str, extra_roots: list[str] | None 
         "swap": swap,
         "deleted_open_bytes": 0,
     }
+
+
+def python_fast_audit_cli(policy: Policy | None = None, extra_roots: list[str] | None = None) -> dict[str, Any]:
+    """CLI-compatible Python fallback for `siso-disk fast-audit` when native engine is disabled/unavailable."""
+    pol = policy if policy is not None else Policy.load(None)
+    home = os.path.expanduser("~")
+    raw = _python_fast_audit(pol, home, extra_roots=extra_roots)
+    try:
+        sv = os.statvfs("/")
+        fr = sv.f_frsize or sv.f_bsize
+        total_b = int(sv.f_blocks * fr)
+        free_b = int(sv.f_bavail * fr)
+        used_b = max(0, int((sv.f_blocks - sv.f_bfree) * fr))
+    except OSError:
+        total_b = free_b = used_b = 0
+    raw["os"] = "darwin" if sys.platform == "darwin" else ("linux" if sys.platform.startswith("linux") else sys.platform)
+    raw["arch"] = platform.machine()
+    raw["df"] = {"root": {"total_bytes": total_b, "free_bytes": free_b, "used_bytes": used_b}}
+    raw["tmp_summary"] = raw.get("tmp_mounts", [])
+    raw["vm_disks"] = raw.get("vm_images", [])
+    return raw
 
 
 def _read_git_file_head(git_dir: str) -> tuple[str, str]:
@@ -1096,6 +1136,34 @@ def _remote_oids_set(common_dir: str) -> set[str]:
     return oids
 
 
+def _has_live_linked_worktrees(git_dir: str) -> bool:
+    """Return True if `git_dir/worktrees/*/gitdir` points to at least one existing linked worktree."""
+    wt_root = os.path.join(git_dir, "worktrees")
+    if not os.path.isdir(wt_root) or os.path.islink(wt_root):
+        return False
+    try:
+        with os.scandir(wt_root) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                gitdir_file = os.path.join(entry.path, "gitdir")
+                try:
+                    with open(gitdir_file, "r", encoding="utf-8", errors="ignore") as fh:
+                        target = fh.readline().strip()
+                except OSError:
+                    continue
+                if not target:
+                    continue
+                if not os.path.isabs(target):
+                    target = os.path.normpath(os.path.join(entry.path, target))
+                wt_checkout = os.path.dirname(target)
+                if wt_checkout and os.path.isdir(wt_checkout):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _parse_git_config_meta(common_dir: str) -> dict[str, Any]:
     cfg_path = os.path.join(common_dir, "config")
     meta = {"remote_url": "", "is_bare": False, "gc_auto_off": False, "maint_auto_off": False}
@@ -1165,6 +1233,7 @@ def _quick_git_dirty(repo_path: str, timeout_s: float = 1.2) -> tuple[bool | Non
 def _python_git_probe(roots: list[str], max_depth: int = 3, timeout_s: float = 15.0) -> list[dict[str, Any]]:
     """Fast bounded Python `.git` probe fallback (read-only, lock-free)."""
     deadline = time.monotonic() + max(1.0, timeout_s)
+    dirty_deadline = min(deadline, time.monotonic() + 1.5)
     seen: set[str] = set()
     results: list[dict[str, Any]] = []
     remote_oids_cache: dict[str, set[str]] = {}
@@ -1193,8 +1262,10 @@ def _python_git_probe(roots: list[str], max_depth: int = 3, timeout_s: float = 1
 
         dirty: bool | None = False if kind == "bare" else None
         dirty_count = 0
-        if kind != "bare" and time.monotonic() < deadline - 0.5:
-            dirty, dirty_count = _quick_git_dirty(real_repo, timeout_s=min(1.0, max(0.2, deadline - time.monotonic())))
+        if kind != "bare" and time.monotonic() < dirty_deadline:
+            dirty, dirty_count = _quick_git_dirty(
+                real_repo, timeout_s=min(0.4, max(0.1, dirty_deadline - time.monotonic()))
+            )
 
         try:
             mtime = int(os.lstat(real_repo).st_mtime)
@@ -1212,6 +1283,7 @@ def _python_git_probe(roots: list[str], max_depth: int = 3, timeout_s: float = 1
             "kind": kind,
             "is_worktree": kind == "worktree",
             "is_bare": kind == "bare",
+            "has_linked_worktrees": _has_live_linked_worktrees(git_dir) if kind != "worktree" else False,
             "git_dir": os.path.realpath(git_dir),
             "common_dir": common_dir,
             "remote_url": cfg["remote_url"],
@@ -1399,6 +1471,8 @@ def _normalize_audit_payload(
     home: str,
     deadline: float,
     allowed_roots: tuple[str, ...] | None = None,
+    *,
+    include_walk: bool = True,
 ) -> dict[str, Any]:
     """Unify output from `native_fast.native_fast_audit()` and `_python_fast_audit()` into one schema."""
     def _in_scope(p: str) -> bool:
@@ -1524,7 +1598,7 @@ def _normalize_audit_payload(
                         mtime = int(os.lstat(vpath).st_mtime)
                     except OSError:
                         pass
-                    if len(raw_vers) >= 2 and time.monotonic() < deadline:
+                    if include_walk and len(raw_vers) >= 2 and time.monotonic() < deadline:
                         sz, files, _ = scanner._bounded_tree_size(vpath, min(deadline, time.monotonic() + 1.0))
                 versions.append({
                     "version": v,
@@ -1552,7 +1626,7 @@ def _normalize_audit_payload(
         if p and os.path.isdir(p) and "pnpm" in p.lower() and _in_scope(p) and os.path.realpath(p) not in seen_pnpm_roots
     ]
     if extra_pkg_stores and time.monotonic() < deadline:
-        for ps in _probe_pnpm_stores(home, policy, min(deadline, time.monotonic() + 1.5)):
+        for ps in _probe_pnpm_stores(home, policy, min(deadline, time.monotonic() + 1.5), include_walk=include_walk):
             pr = os.path.realpath(str(ps.get("root") or ""))
             if pr and pr not in seen_pnpm_roots and _in_scope(pr):
                 seen_pnpm_roots.add(pr)
@@ -1580,10 +1654,34 @@ def _normalize_audit_payload(
             "mtime": int(vm.get("mtime", 0)),
         })
 
-    chrome_clones = list(raw.get("chrome_clones") or [])
-    if "chrome_clones" not in raw:
-        chrome_clones = _probe_chrome_codesign_clones()
-    swap = raw.get("swap") if isinstance(raw.get("swap"), dict) else _probe_swap()
+    if "chrome_clones" in raw and isinstance(raw.get("chrome_clones"), list):
+        chrome_clones: list[dict[str, Any]] = []
+        for cl in raw["chrome_clones"]:
+            if not isinstance(cl, dict) or not cl.get("path"):
+                continue
+            cpath = str(cl["path"])
+            chrome_clones.append({
+                "root": str(cl.get("root") or os.path.dirname(cpath)),
+                "path": cpath,
+                "name": str(cl.get("name") or os.path.basename(cpath.rstrip("/"))),
+                "bytes": int(cl.get("bytes", cl.get("size_bytes", 0))),
+                "files": int(cl.get("files", cl.get("file_count", 0))),
+                "mtime": int(cl.get("mtime", 0)),
+                "live_browser": bool(cl.get("live_browser", False)),
+            })
+    else:
+        chrome_clones = _probe_chrome_codesign_clones(include_walk=include_walk)
+
+    raw_swap = raw.get("swap")
+    if isinstance(raw_swap, dict):
+        sw_total = int(raw_swap.get("total_bytes", 0))
+        sw_used = int(raw_swap.get("used_bytes", max(0, sw_total - int(raw_swap.get("free_bytes", sw_total)))))
+        sw_pct = float(
+            raw_swap.get("used_pct", round(sw_used * 100.0 / sw_total, 1) if sw_total > 0 else 0.0)
+        )
+        swap = {"total_bytes": sw_total, "used_bytes": sw_used, "used_pct": sw_pct}
+    else:
+        swap = _probe_swap()
 
     return {
         "source": str(raw.get("source") or "native_fast_audit"),
@@ -1703,6 +1801,11 @@ def _normalize_git_item(raw: dict[str, Any]) -> dict[str, Any]:
     maint_auto_off = bool(
         raw.get("maint_auto_off", str(maint_raw).strip().lower() == "false" if maint_raw is not None else False)
     )
+    mtime_raw = raw.get("mtime", raw.get("index_mtime", raw.get("last_activity", 0)))
+    if not mtime_raw and raw.get("activity_ns"):
+        mtime_raw = int(raw["activity_ns"]) // 1_000_000_000
+    elif not mtime_raw and raw.get("last_activity_ns"):
+        mtime_raw = int(raw["last_activity_ns"]) // 1_000_000_000
     return {
         "path": real_path,
         "kind": kind,
@@ -1723,7 +1826,7 @@ def _normalize_git_item(raw: dict[str, Any]) -> dict[str, Any]:
         "tmp_pack_bytes": int(raw.get("tmp_pack_bytes", 0)),
         "gc_auto_off": gc_auto_off,
         "maint_auto_off": maint_auto_off,
-        "mtime": int(raw.get("mtime", raw.get("index_mtime", raw.get("last_activity", 0)))),
+        "mtime": int(mtime_raw or 0),
         "physical_bytes": int(raw.get("physical_bytes", raw.get("bytes", 0))),
     }
 
@@ -1906,13 +2009,14 @@ def _select_canonical_clones(git_repos: list[dict[str, Any]], policy: Policy, re
         cat_entry = repo_homes.get(remote_key, {})
         expected_local = os.path.realpath(os.path.expanduser(cat_entry["local_path"])) if cat_entry.get("local_path") else ""
 
-        def _rank(c: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        def _rank(c: dict[str, Any]) -> tuple[int, int, int, int, int, str]:
             p = c["path"]
+            hosts_wt = 0 if c.get("has_linked_worktrees") else 1
             exact_cat = 0 if (expected_local and p == expected_local) else 1
             in_prim = 0 if any(p.startswith(pr + os.sep) for pr in prim_roots) else 1
             is_l0 = 0 if policy.classify(p)[0] == "L0" else 1
             not_bare = 0 if not c["is_bare"] else 1
-            return (exact_cat, in_prim, is_l0, not_bare, p)
+            return (hosts_wt, exact_cat, in_prim, is_l0, not_bare, p)
 
         clones_sorted = sorted(clones, key=_rank)
         chosen[remote_key] = clones_sorted[0]["path"]
@@ -1981,7 +2085,12 @@ def _classify_git_checkout(
         or cat_entry.get("state") in ("archived", "gone", "deleted")
     ):
         provenance = "GITHUB-ARCHIVED-LOCAL"
-    elif remote_key and canonical_by_remote.get(remote_key) and canonical_by_remote[remote_key] != path:
+    elif (
+        remote_key
+        and canonical_by_remote.get(remote_key)
+        and canonical_by_remote[remote_key] != path
+        and not repo.get("has_linked_worktrees")
+    ):
         provenance = "GITHUB-DUPLICATE"
     elif remote_key:
         provenance = "GITHUB-CANONICAL"
@@ -2814,6 +2923,47 @@ def format_brief(atlas: dict[str, Any], core_diff: dict[str, Any] | None = None)
     return text
 
 
+def _dedup_ancestor_roots(roots: list[str]) -> list[str]:
+    """Deduplicate existing directories and drop any root nested under another root in the list."""
+    unique: list[str] = []
+    seen: set[str] = set()
+    for gr in roots:
+        if not gr or not os.path.isdir(gr):
+            continue
+        rp = os.path.realpath(gr)
+        if rp not in seen:
+            seen.add(rp)
+            unique.append(rp)
+    unique.sort(key=lambda p: (p.count(os.sep), len(p), p))
+    kept: list[str] = []
+    for rp in unique:
+        if any(rp == parent or rp.startswith(parent.rstrip(os.sep) + os.sep) for parent in kept):
+            continue
+        kept.append(rp)
+    return kept
+
+
+def _known_durable_sqlite_paths(effective_home: str, real_home: str, walk_scope: str) -> list[str]:
+    """Fast O(1) discovery of known durable `.t3/userdata` and `siso-disk` state SQLite files."""
+    out: list[str] = []
+    t3_dir = os.path.join(effective_home, ".t3", "userdata")
+    if os.path.isdir(t3_dir):
+        for pat in ("*.sqlite", "*.sqlite3", "*.db", "*/*.sqlite", "*/*.sqlite3", "*/*.db"):
+            for match in glob.glob(os.path.join(t3_dir, pat)):
+                if os.path.isfile(match) and not os.path.islink(match):
+                    out.append(match)
+    state_dirs = [os.path.join(effective_home, ".local", "state", "siso-disk")]
+    if walk_scope == "host":
+        xdg_state = os.environ.get("XDG_STATE_HOME", os.path.join(real_home, ".local", "state"))
+        state_dirs.append(os.path.join(xdg_state, "siso-disk"))
+    for sdir in state_dirs:
+        for fn in ("index.sqlite", "state.sqlite"):
+            cand = os.path.join(sdir, fn)
+            if os.path.isfile(cand) and not os.path.islink(cand):
+                out.append(cand)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Main Entrypoint: `generate_atlas`
 # ---------------------------------------------------------------------------
@@ -2871,10 +3021,14 @@ def generate_atlas(
 
     # Step 1: Physical truth (audit + walk/store fallback)
     raw_audit: dict[str, Any] | None = None
-    if nf is not None and callable(getattr(nf, "native_fast_audit", None)):
+    fa_fn = getattr(nf, "native_fast_audit", None) if nf is not None else None
+    if callable(fa_fn):
         try:
             extra = [r for r in (policy.scan_roots + policy.archive_roots) if os.path.isdir(r)]
-            raw_audit = nf.native_fast_audit(extra_roots=extra, timeout_s=10.0)
+            try:
+                raw_audit = fa_fn(extra_roots=extra, budget_ms=1500, timeout_s=10.0)
+            except TypeError:
+                raw_audit = fa_fn(extra_roots=extra, timeout_s=10.0)
         except Exception:
             raw_audit = None
     subtree_allowed: tuple[str, ...] | None = None
@@ -2887,10 +3041,21 @@ def generate_atlas(
 
     if isinstance(raw_audit, dict):
         audit = _normalize_audit_payload(
-            raw_audit, policy, effective_home, time.monotonic() + 3.0, allowed_roots=subtree_allowed
+            raw_audit,
+            policy,
+            effective_home,
+            time.monotonic() + 3.0,
+            allowed_roots=subtree_allowed,
+            include_walk=include_walk,
         )
     else:
-        audit = _python_fast_audit(policy, effective_home, extra_roots=list(policy.archive_roots), timeout_s=10.0)
+        audit = _python_fast_audit(
+            policy,
+            effective_home,
+            extra_roots=list(policy.archive_roots),
+            timeout_s=10.0,
+            include_walk=include_walk,
+        )
 
     # Keep subtree/sandbox audits strictly isolated to `target_root` and declared policy roots.
     if subtree_allowed is not None:
@@ -2988,9 +3153,8 @@ def generate_atlas(
         else:
             walk_payload = _normalize_walk_payload({"source": "empty", "regions": []}, target_root)
 
-    # Step 2: Git repos & worktrees
+    # Step 2: Git repos & worktrees (never scan broad policy.scan_roots like ~; ancestor-dedup roots)
     git_roots_raw: list[str] = [
-        *policy.scan_roots,
         *policy.primary_repo_roots,
         *policy.worktree_roots,
         *policy.git_garbage_roots,
@@ -3007,24 +3171,36 @@ def generate_atlas(
             cand = os.path.join(target_root, sub)
             if os.path.isdir(cand):
                 git_roots_raw.append(cand)
-    git_roots: list[str] = []
-    seen_roots: set[str] = set()
-    for gr in git_roots_raw:
-        if not gr or not os.path.isdir(gr):
-            continue
-        rp = os.path.realpath(gr)
-        if rp not in seen_roots:
-            seen_roots.add(rp)
-            git_roots.append(rp)
+    git_roots = _dedup_ancestor_roots(git_roots_raw)
 
     raw_git: list[dict[str, Any]] | None = None
-    if nf is not None and callable(getattr(nf, "native_git_probe", None)):
-        try:
-            res = nf.native_git_probe(git_roots, max_depth=3, timeout_s=15.0)
-            if isinstance(res, list):
-                raw_git = [x for x in res if isinstance(x, dict)]
-        except Exception:
-            raw_git = None
+    if nf is not None:
+        git_scan_fn = getattr(nf, "native_git_scan", None)
+        if callable(git_scan_fn):
+            try:
+                res = git_scan_fn(
+                    git_roots,
+                    max_depth=3,
+                    budget_ms=2500,
+                    include_bare=False,
+                    include_activity=True,
+                    timeout_s=5.0,
+                )
+                if isinstance(res, dict) and isinstance(res.get("repos"), list):
+                    raw_git = [x for x in res["repos"] if isinstance(x, dict)]
+                elif isinstance(res, list):
+                    raw_git = [x for x in res if isinstance(x, dict)]
+            except Exception:
+                raw_git = None
+        if raw_git is None:
+            git_probe_fn = getattr(nf, "native_git_probe", None)
+            if callable(git_probe_fn):
+                try:
+                    res = git_probe_fn(git_roots, max_depth=3, timeout_s=15.0)
+                    if isinstance(res, list):
+                        raw_git = [x for x in res if isinstance(x, dict)]
+                except Exception:
+                    raw_git = None
     if raw_git is None:
         raw_git = _python_git_probe(git_roots, max_depth=3, timeout_s=15.0)
 
@@ -3035,9 +3211,9 @@ def generate_atlas(
             normalized_git_map[norm["path"]] = norm
     git_list = list(normalized_git_map.values())
 
-    # Enrich linked worktrees from zero-subprocess `native_git_probe` with lock-free remote OID check + bounded dirty check.
+    # Enrich linked worktrees with lock-free remote OID check + strictly bounded dirty check (<= 1.5s total).
     remote_oids_cache: dict[str, set[str]] = {}
-    dirty_deadline = time.monotonic() + 4.0
+    dirty_deadline = time.monotonic() + 1.5
     for repo in git_list:
         if not repo["head_pushed_hint"] and repo["head_oid"] and repo["common_dir"]:
             cd = repo["common_dir"]
@@ -3046,7 +3222,9 @@ def generate_atlas(
             if repo["head_oid"] in remote_oids_cache[cd]:
                 repo["head_pushed_hint"] = True
         if repo["is_worktree"] and repo["dirty"] is None and time.monotonic() < dirty_deadline:
-            d_flag, d_cnt = _quick_git_dirty(repo["path"], timeout_s=min(0.8, max(0.2, dirty_deadline - time.monotonic())))
+            d_flag, d_cnt = _quick_git_dirty(
+                repo["path"], timeout_s=min(0.4, max(0.1, dirty_deadline - time.monotonic()))
+            )
             repo["dirty"] = d_flag
             repo["dirty_count"] = d_cnt
 
@@ -3072,8 +3250,11 @@ def generate_atlas(
             sqlite_candidates.extend(glob.glob(expanded))
         elif os.path.isfile(expanded):
             sqlite_candidates.append(expanded)
-    disc_roots = [target_root] if os.path.isdir(target_root) else list(policy.scan_roots)
-    sqlite_candidates.extend(_discover_large_sqlite_files(disc_roots, min_bytes=DEFAULT_SQLITE_MIN_BYTES, timeout_s=2.5))
+    if include_walk:
+        disc_roots = [target_root] if os.path.isdir(target_root) else list(policy.scan_roots)
+        sqlite_candidates.extend(_discover_large_sqlite_files(disc_roots, min_bytes=DEFAULT_SQLITE_MIN_BYTES, timeout_s=2.5))
+    else:
+        sqlite_candidates.extend(_known_durable_sqlite_paths(effective_home, real_home, walk_scope))
     # Deduplicate SQLite candidates by realpath before lock-free probing.
     dedup_sqlite_candidates: list[str] = []
     seen_sq: set[str] = set()
@@ -3218,7 +3399,7 @@ def generate_atlas(
     system_os_bytes = int(audit.get("system_os_bytes", 0))
     apfs_other_volumes_bytes = 0
     if walk_scope == "host":
-        if system_os_bytes <= 0 and sys.platform == "linux":
+        if include_walk and system_os_bytes <= 0 and sys.platform == "linux":
             system_os_bytes = _bounded_system_os_bytes(target_root, real_home, time.monotonic() + 3.0)
         elif sys.platform == "darwin" and os.path.isdir(sight.DATA):
             try:

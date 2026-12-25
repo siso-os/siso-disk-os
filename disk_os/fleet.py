@@ -613,8 +613,10 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
   <key>Label</key><string>com.siso.disk-fingerprint</string>
   <key>ProgramArguments</key><array><string>{xml_escape(bin_path)}</string><string>fingerprint</string></array>
   <key>StartInterval</key><integer>300</integer>
-  <key>ProcessType</key><string>Background</string>
+  <key>TimeOut</key><integer>300</integer>
+  <key>ProcessType</key><string>Standard</string>
   <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
 </dict></plist>
 """}
 
@@ -648,7 +650,7 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
     <string>{guard_cmd}</string>
   </array>
   <key>StartInterval</key><integer>900</integer>
-  <key>TimeOut</key><integer>3000</integer>
+  <key>TimeOut</key><integer>1800</integer>
   <key>StandardOutPath</key><string>{x_log}/guard.out.log</string>
   <key>StandardErrorPath</key><string>{x_log}/guard.err.log</string>
 </dict>
@@ -667,7 +669,7 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
     <string>{scan_cmd}</string>
   </array>
   <key>StartInterval</key><integer>3600</integer>
-  <key>TimeOut</key><integer>900</integer>
+  <key>TimeOut</key><integer>600</integer>
   <key>StandardOutPath</key><string>{x_log}/scan.out.log</string>
   <key>StandardErrorPath</key><string>{x_log}/scan.err.log</string>
 </dict>
@@ -697,7 +699,8 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
 """
         return units
 
-    # mac-client: Background priority, skip autopilot while on battery, L1-only by default (--max-lanes 0).
+    # mac-client: Standard ProcessType with Nice=10 + LowPriorityIO so background VM load never starves Disk OS;
+    # skip autopilot while on battery, L1-only by default (--max-lanes 0).
     numeric = " --strict-numeric" if profile == LOCAL_ONLY else ""
     client_scan = xml_escape(f"{q_bin} scan --fast --budget 0.45 && {q_bin} heartbeat --role {profile}{numeric} --json")
     client_ap = xml_escape(f"pmset -g batt | grep -q 'AC Power' && {q_bin} autopilot --apply --max-lanes 0")
@@ -716,9 +719,10 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
     <string>{client_guard}</string>
   </array>
   <key>StartInterval</key><integer>900</integer>
-  <key>ProcessType</key><string>Background</string>
+  <key>TimeOut</key><integer>1800</integer>
+  <key>ProcessType</key><string>Standard</string>
   <key>LowPriorityIO</key><true/>
-  <key>Nice</key><integer>15</integer>
+  <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>{x_log}/guard.out.log</string>
   <key>StandardErrorPath</key><string>{x_log}/guard.err.log</string>
 </dict>
@@ -736,9 +740,10 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
     <string>{client_scan}</string>
   </array>
   <key>StartInterval</key><integer>3600</integer>
-  <key>ProcessType</key><string>Background</string>
+  <key>TimeOut</key><integer>600</integer>
+  <key>ProcessType</key><string>Standard</string>
   <key>LowPriorityIO</key><true/>
-  <key>Nice</key><integer>15</integer>
+  <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>{x_log}/scan.out.log</string>
   <key>StandardErrorPath</key><string>{x_log}/scan.err.log</string>
 </dict>
@@ -760,9 +765,10 @@ def _render_launchagents(bin_path: str, home: str, profile: str = "mac-server") 
     <key>Hour</key><integer>4</integer>
     <key>Minute</key><integer>20</integer>
   </dict>
-  <key>ProcessType</key><string>Background</string>
+  <key>TimeOut</key><integer>3600</integer>
+  <key>ProcessType</key><string>Standard</string>
   <key>LowPriorityIO</key><true/>
-  <key>Nice</key><integer>15</integer>
+  <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>{x_log}/autopilot.out.log</string>
   <key>StandardErrorPath</key><string>{x_log}/autopilot.err.log</string>
 </dict>

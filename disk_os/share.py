@@ -468,7 +468,8 @@ def anywhere(policy: Policy, apply: bool = False, budget_s: float = 300.0) -> di
                 sources = [first[0].path]
                 for block in others:
                     why = [_shared(sources, one, held, recent, apply) for one in block]
-                    for one, reason in zip(block, why, strict=True):
+                    assert len(block) == len(why)
+                    for one, reason in zip(block, why):
                         if reason:
                             out["skipped"][reason] = out["skipped"].get(reason, 0) + 1
                         else:

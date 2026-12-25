@@ -67,7 +67,7 @@ def decide(job: Workload, free: int | None, mem: dict[str, Any], claims: Claims 
     disk = free - floor - claims.disk if free is not None else None
     # Every limit keeps its own reserve. Jobs share the machine and the widest limit, so their claims count there. A
     # narrower one is this command's own.
-    wide = [scope for scope in ("shared_mem", "host_mem") if scope + "_total_bytes" in mem]
+    wide = [scope for scope in ("shared_mem", "host_mem") if mem.get(scope + "_total_bytes") is not None]
     rooms = []
     for scope in ("mem", *wide):
         most, spare = _bytes(mem.get(scope + "_total_bytes")), _bytes(mem.get(scope + "_avail_bytes"))
