@@ -153,6 +153,20 @@ class _Skip(Exception):
     pass
 
 
+def _holds(src_fd: int, dfd: int, name: str, size: int) -> bool:
+    """True only when `name` in `dfd` holds exactly the bytes of `src_fd`. Any error reads as different."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    except OSError:
+        return False
+    try:
+        return _same_bytes(src_fd, fd, size)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _replace_darwin(src_fd: int, src_fence: tuple[int, int, int, int], tgt_dir: str, name: str,
                     tgt_st: os.stat_result) -> None:
     lib = _darwin_libc()
@@ -167,6 +181,9 @@ def _replace_darwin(src_fd: int, src_fence: tuple[int, int, int, int], tgt_dir: 
         created = True
         if _fence(os.fstat(src_fd)) != src_fence:
             raise _Skip("source-changed")
+        made = os.lstat(tmp, dir_fd=dfd)  # a clone belongs to whoever made it, and to its folder's group
+        if (made.st_uid, made.st_gid) != (tgt_st.st_uid, tgt_st.st_gid):
+            raise _Skip("owner-differs")
         os.chmod(tmp, stat_mod.S_IMODE(tgt_st.st_mode), dir_fd=dfd, follow_symlinks=False)
         os.utime(tmp, ns=(tgt_st.st_atime_ns, tgt_st.st_mtime_ns), dir_fd=dfd, follow_symlinks=False)
         if lib.renameatx_np(dfd, tmp_b, dfd, name.encode(), RENAME_SWAP) != 0:
@@ -174,7 +191,10 @@ def _replace_darwin(src_fd: int, src_fence: tuple[int, int, int, int], tgt_dir: 
             raise _Skip(f"renameatx_np:{errno.errorcode.get(err, err)}")
         # `tmp` now holds whatever sat at `name` a moment ago. It must be the exact file we compared.
         old = os.lstat(tmp, dir_fd=dfd)
-        if (old.st_ino, old.st_size, old.st_mtime_ns) != (tgt_st.st_ino, tgt_st.st_size, tgt_st.st_mtime_ns):
+        # A change time that moved alone (the swap itself, or macOS adding an attribute, can move it) is accepted only when
+        # the file we took out holds exactly the bytes we put in; anything else goes back.
+        moved = _fence(old) != _fence(tgt_st)
+        if moved and (_fence(old)[:3] != _fence(tgt_st)[:3] or not _holds(src_fd, dfd, tmp, old.st_size)):
             if lib.renameatx_np(dfd, tmp_b, dfd, name.encode(), RENAME_SWAP) != 0:
                 # Could not swap back: leave both files, report loudly, never delete either.
                 created = False
@@ -243,7 +263,7 @@ def _find_dep_dirs(member: str, names: set[str], max_depth: int = 4) -> list[str
     return found
 
 
-def _walk_files(base: str) -> dict[str, os.stat_result]:
+def _walk_files(base: str, deadline: float | None = None) -> dict[str, os.stat_result]:
     files: dict[str, os.stat_result] = {}
     stack = [base]
     try:
@@ -251,6 +271,8 @@ def _walk_files(base: str) -> dict[str, os.stat_result]:
     except OSError:
         return files
     while stack:
+        if deadline is not None and time.monotonic() > deadline:
+            return files
         cur = stack.pop()
         try:
             with os.scandir(cur) as it:
@@ -347,6 +369,9 @@ def dedupe_group(
                 break
             by_rel: dict[str, list[tuple[str, os.stat_result]]] = {}
             for lane in owners:
+                if time.monotonic() > deadline:
+                    truncated = True
+                    break
                 pbase = os.path.join(lane, rel, pkg)
                 try:
                     pst = os.lstat(pbase)
@@ -355,9 +380,17 @@ def dedupe_group(
                 if stat_mod.S_ISREG(pst.st_mode):
                     by_rel.setdefault(pkg, []).append((lane, pst))
                 elif stat_mod.S_ISDIR(pst.st_mode):
-                    for frel, fst in _walk_files(pbase).items():
+                    for frel, fst in _walk_files(pbase, deadline=deadline).items():
                         by_rel.setdefault(os.path.join(pkg, frel), []).append((lane, fst))
+                    if time.monotonic() > deadline:
+                        truncated = True
+                        break
+            if truncated:
+                break
             for frel, entries in by_rel.items():
+                if time.monotonic() > deadline:
+                    truncated = True
+                    break
                 if len(entries) < 2:
                     continue
                 stats["files_seen"] += len(entries)
@@ -420,13 +453,14 @@ def _dedupe_one_path(rel: str, frel: str, entries: list[tuple[str, os.stat_resul
                 def _rank(item: tuple[str, os.stat_result, int | None]) -> tuple[int, int]:
                     k = item[2]
                     return (counts.get(k, 0) if k is not None else 0, 1 if l0_reason[item[0]] else 0)
-                src_lane, src_st, src_key = max(remaining, key=_rank)
+                src_lane, _walk_src_st, src_key = max(remaining, key=_rank)
                 src_fd = fds[src_lane]
                 try:
-                    src_fence = _fence(os.fstat(src_fd))
+                    src_st = os.fstat(src_fd)
                 except OSError:
                     skip("source-stat-failed")
                     break
+                src_fence = _fence(src_st)
                 src_x = _xattrs(src_fd) if _SYSTEM == "Darwin" else {}
                 src_acl = _has_acl(src_fd)
                 nxt: list[tuple[str, os.stat_result, int | None]] = []

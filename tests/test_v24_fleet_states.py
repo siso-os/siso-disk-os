@@ -159,7 +159,7 @@ class FleetStatesTests(unittest.TestCase):
         from disk_os import fleet as fleet_mod
 
         for prof in ("mac-client", "mac-server"):
-            caches = fleet_mod.build_profile_policy(prof, "/Users/x")["cache_paths"]
+            caches = fleet_mod.build_profile_policy(prof, "/Users/user")["cache_paths"]
             clones = [c for c in caches if c.endswith("com.google.Chrome.code_sign_clone")]
             if fleet_mod.platform.system() == "Darwin":
                 self.assertEqual(len(clones), 1)
@@ -198,10 +198,10 @@ class FleetStatesTests(unittest.TestCase):
         from disk_os import fleet as fleet_mod
 
         for prof in ("mac-client", "mac-server", "linux-workstation"):
-            pol = fleet_mod.build_profile_policy(prof, "/home/x")
-            self.assertIn("/home/x/.npm/_cacache", pol["cache_paths"])
+            pol = fleet_mod.build_profile_policy(prof, "/home/user")
+            self.assertIn("/home/user/.npm/_cacache", pol["cache_paths"])
         for prof in ("mac-client", "mac-server"):
-            self.assertIn("/home/x/.npm", fleet_mod.build_profile_policy(prof, "/home/x")["scan_roots"])
+            self.assertIn("/home/user/.npm", fleet_mod.build_profile_policy(prof, "/home/user")["scan_roots"])
 
 
 if __name__ == "__main__":

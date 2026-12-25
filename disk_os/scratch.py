@@ -32,12 +32,12 @@ import time
 from typing import Any
 
 from disk_os import move_guard
-from disk_os.ephemeral import BULK_DIRS
+from disk_os.ephemeral import BULK_DIRS, _is_secret
 from disk_os.fs_ops import FsOpError, safe_rename, safe_rmdir_beneath
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.mutator import SCRATCH_QUARANTINE_HOLD_S, SafetyRefusal, quarantine_worktree
 from disk_os.policy import Policy
-from disk_os.scanner import _is_sensitive_ignored, discover_live_proc_paths, discover_service_referenced_paths
+from disk_os.scanner import discover_live_proc_paths, discover_service_referenced_paths
 
 RESERVED_PREFIX = ".siso-"
 LOCKFILES = {
@@ -45,6 +45,7 @@ LOCKFILES = {
     "target": ("Cargo.lock",),
 }
 ALWAYS_SHED = frozenset({"__pycache__", ".turbo"})
+TEST_CACHES = frozenset({".pytest_cache", ".mypy_cache", ".ruff_cache"})
 EMPTY_BUNDLE = "Refusing to create empty bundle"
 
 
@@ -113,6 +114,8 @@ def _z(raw: bytes) -> list[str]:
 def is_regenerable_rel(rel: str, allow: frozenset[str] | set[str]) -> bool:
     """Same rule as the worktree preflight (P2-1): top-level component or basename is a build dir."""
     rel = rel.strip("/")
+    if not TEST_CACHES.isdisjoint(rel.split("/")):  # each brings a .gitignore of its own, which git then lists by itself
+        return True
     return rel.split("/", 1)[0] in allow or os.path.basename(rel) in allow or rel.endswith(".next/cache")
 
 
@@ -255,7 +258,7 @@ def inspect_entry(path: str, root_dev: int, cutoff: float) -> dict[str, Any]:
                 fst = os.lstat(fp)
             except OSError:
                 return _hold("unreadable-file")
-            if not in_bulk and _is_sensitive_ignored(fn):
+            if not in_bulk and _is_secret(fp, fst):
                 return _hold(f"sensitive-file:{fn}")
             total += fst.st_size
             if in_bulk:
@@ -291,7 +294,7 @@ def _safe_subtree(path: str, dev: int, policy: Policy) -> tuple[bool, str, int]:
                 return (False, "unreadable-descendant", 0)
             if st.st_dev != dev:
                 return (False, "nested-mountpoint", 0)
-            if name in files and _is_sensitive_ignored(name):
+            if name in files and _is_secret(fp, st):
                 return (False, f"contains-sensitive-file:{name}", 0)
             if name in files:
                 total += st.st_size

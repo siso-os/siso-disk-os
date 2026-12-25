@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from disk_os import compress, thin
+from disk_os import autopilot, compress, thin
 from disk_os.autopilot import run_guard
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
@@ -150,6 +150,46 @@ class Compress(Room):
         policy = Policy(policy_source="test", sacred_paths=(safe,), compress_folders=(safe, link, "/nowhere"))
         rows = compress.compress_folders(policy, self.store, dry_run=False)["folders"]
         self.assertEqual([bool(r.get("skipped")) for r in rows], [True] * 3)
+
+    def test_a_nearly_full_disk_takes_fresh_files_largest_first(self) -> None:
+        self.patch(compress, "WAIT", 24 * 3600.0)
+        temporary = os.path.join(self.tmp, "temporary")
+        os.makedirs(temporary)
+        self.patch(compress, "TEMPORARY", temporary)
+        little, big = self.file("little"), self.file("big", b"many of the same words\n" * 90000)
+        passing = self.file("../temporary/passing", b"a result\n" * 30000)
+        self.assertEqual(self.run_it()["files"], 0)  # a normal round waits a day
+        self.assertEqual(self.run_it(low=True)["files"], 0)  # written this minute
+        self.patch(compress, "LOW_WAIT", -60.0)
+        self.patch(compress, "LARGEST", os.path.getsize(big) - 1)
+        before, order, real = [self.look(p) for p in (little, big, passing)], [], compress._store
+        with mock.patch.object(compress, "in_use", return_value={little}):
+            self.run_it(low=True)
+        self.assertEqual([self.small(p) for p in (little, big, passing)], [False, False, True])  # open; too large; done
+        self.patch(compress, "LARGEST", 1 << 40)
+        with mock.patch.object(compress, "_store", side_effect=lambda p, *a: order.append(p) or real(p, *a)):
+            rows = compress.compress_folders(self.policy, self.store, dry_run=False, low=True)
+        self.assertEqual(order, [big, little])
+        self.assertGreater(rows["freed_bytes"], 0)
+        self.assertTrue(self.small(little) and self.small(big))
+        self.assertEqual([self.look(p) for p in (little, big, passing)], before)
+
+
+class FirstAid(Room):
+    def test_the_guard_packs_before_all_else_only_when_space_is_critical(self) -> None:
+        gib, order = 1024**3, []
+        policy = Policy(policy_source="test", compress_folders=("/nowhere",), finished_copies={"landed_hours": 6},
+                        alarm={"below_gib": 25, "command": ["true"]})
+        packed = mock.patch.object(autopilot, "compress_folders", side_effect=lambda *a, **kw: order.append(kw) or {"freed_bytes": 7})
+        swept = mock.patch.object(autopilot, "sweep_finished", side_effect=lambda *a: order.append("finished") or {})
+        with packed, swept, mock.patch.object(autopilot, "run_autopilot", return_value={"summary": {"df_free_after_bytes": 0}}), \
+                mock.patch.object(autopilot, "reap_orphaned_headless_browsers", return_value={"detected_count": 0}):
+            for free in (26, 24, 24):
+                if free == 24 and len(order) == 1:  # finished copies are due again
+                    os.unlink(os.path.join(os.path.dirname(self.store.db_path), autopilot.FINISHED_STAMP))
+                run_guard(policy, self.store, floor_gib=30, apply=True, free_bytes=free * gib, issues_path=os.path.join(self.tmp, "i.jsonl"),
+                          runs_path=os.path.join(self.tmp, "r.jsonl"))
+        self.assertEqual(order, ["finished", {"dry_run": False, "budget_s": 300.0, "low": True}, "finished"])  # then a pause
 
 
 class Thin(Room):

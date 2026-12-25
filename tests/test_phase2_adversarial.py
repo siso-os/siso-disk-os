@@ -154,7 +154,7 @@ class Phase2AdversarialTests(unittest.TestCase):
         nested = os.path.join(wt, "vendor", "sub-repo")
         os.makedirs(os.path.join(nested, "dist"))
         _git(nested, "init", "-q")
-        _git(nested, "config", "user.email", "t@e.com")
+        _git(nested, "config", "user.email", "test@example.invalid")
         _git(nested, "config", "user.name", "T")
         with open(os.path.join(nested, "dist", "owned.js"), "w") as fh:
             fh.write("nested-owned")
@@ -479,7 +479,11 @@ class Phase2AdversarialTests(unittest.TestCase):
             fh.truncate(150 * 1024 * 1024)
         subprocess.run(["mkfs.btrfs", "-q", img], check=True)
         subprocess.run(["sudo", "-n", "mount", "-o", "loop", img, mnt], check=True)
+        loop_dev = ""
         try:
+            lp = subprocess.run(["losetup", "-j", img], capture_output=True, text=True, check=False)
+            if lp.returncode == 0 and lp.stdout.strip():
+                loop_dev = lp.stdout.strip().splitlines()[0].split(":", 1)[0].strip()
             uid, gid = os.getuid(), os.getgid()
             subprocess.run(["sudo", "-n", "btrfs", "subvolume", "create", os.path.join(mnt, "subA")], check=True, capture_output=True)
             subprocess.run(["sudo", "-n", "btrfs", "subvolume", "create", os.path.join(mnt, "subB")], check=True, capture_output=True)
@@ -510,6 +514,25 @@ class Phase2AdversarialTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(qdir, "payload")))
         finally:
             subprocess.run(["sudo", "-n", "umount", mnt], check=False)
+            if not loop_dev:
+                lp = subprocess.run(["losetup", "-j", img], capture_output=True, text=True, check=False)
+                if lp.returncode == 0 and lp.stdout.strip():
+                    loop_dev = lp.stdout.strip().splitlines()[0].split(":", 1)[0].strip()
+            if loop_dev:
+                try:
+                    with open("/proc/mounts", encoding="utf-8", errors="replace") as mfh:
+                        extra_mounts = [
+                            line.split()[1].encode("utf-8").decode("unicode_escape")
+                            for line in mfh
+                            if line.split()[:1] == [loop_dev]
+                        ]
+                except OSError:
+                    extra_mounts = []
+                for mp in extra_mounts:
+                    subprocess.run(["sudo", "-n", "umount", mp], check=False, capture_output=True)
+                if shutil.which("udisksctl"):
+                    subprocess.run(["udisksctl", "unmount", "-b", loop_dev], check=False, capture_output=True)
+                subprocess.run(["sudo", "-n", "losetup", "-d", loop_dev], check=False, capture_output=True)
 
 
 if __name__ == "__main__":

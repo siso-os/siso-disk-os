@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from disk_os.autopilot import run_autopilot, run_guard
 from disk_os.cli import main
-from disk_os.fleet import _render_launchagents, install_agent, installed_profile
+from disk_os.fleet import _render_launchagents, external_scan, install_agent, installed_profile
+from disk_os.fs_ops import run_lock
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
 from disk_os.scanner import init_db
@@ -31,8 +32,9 @@ class GuardTelemetryTests(unittest.TestCase):
         self.addCleanup(env.stop)
         # The guard takes the hourly snapshot (tests/test_v34_sight.py). Here it must never walk the real disk.
         snapshot = patch("disk_os.cli.refresh_snapshot", return_value={"taken": False})
-        snapshot.start()
-        self.addCleanup(snapshot.stop)
+        for one in (snapshot, patch("disk_os.cli.SURVEY_APART", False)):
+            one.start()
+            self.addCleanup(one.stop)
 
     def cli(self, *args):
         output = io.StringIO()
@@ -137,6 +139,76 @@ class GuardTelemetryTests(unittest.TestCase):
         issue = json.loads(issues.read_text())
         self.assertIn("Dedupe deferred", issue["detail"])
         self.assertIn("pressure", issue["recommended_fix"])
+
+    def test_disabled_external_scan_plist_does_not_suppress_scan_unit(self):
+        launch = self.home / "Library/LaunchAgents"
+        launch.mkdir(parents=True)
+        (launch / "com.siso.machines-siso-disk-scan.plist").touch()
+        disabled = type("R", (), {"stdout": '\t"com.siso.machines-siso-disk-scan" => disabled\n'})()
+        enabled = type("R", (), {"stdout": '\t"com.siso.machines-siso-disk-scan" => enabled\n'})()
+        with patch("disk_os.fleet.platform.system", return_value="Darwin"):
+            with patch("disk_os.fleet.subprocess.run", return_value=disabled):
+                self.assertFalse(external_scan(str(self.home)))
+                self.assertIn("com.siso.disk-scan.plist", _render_launchagents("siso-disk", str(self.home)))
+            with patch("disk_os.fleet.subprocess.run", return_value=enabled):
+                self.assertTrue(external_scan(str(self.home)))
+
+    def test_dry_run_commands_do_not_block_on_run_lock(self):
+        import subprocess, sys
+        store = LeaseStore(str(self.state / "state.sqlite"), str(self.state / "ledgers"))
+        policy = self.state / "policy.json"
+        policy.write_text('{"tmp_roots":[],"finished_copies":{},"compress_folders":[]}')
+        lock = self.state / "run.lock"
+        # Hold run.lock in this process via flock so dry-run calls would hang if they requested run.lock.
+        pkg_root = str(Path(__file__).resolve().parents[1])
+        env = {**os.environ, "PYTHONPATH": pkg_root}
+        with run_lock(str(lock)):
+            for cmd in (["finished"], ["tmp"], ["compress"]):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "disk_os.cli", *cmd, "--policy", str(policy),
+                     "--state-db", str(self.state / "state.sqlite"), "--json"],
+                    capture_output=True, text=True, timeout=5, cwd=pkg_root, env=env,
+                )
+                self.assertEqual(proc.returncode, 0, f"{cmd}: {proc.stderr}")
+            # run_autopilot(apply=False) must also skip run.lock.
+            res = run_autopilot(Policy(policy_source="test"), store, apply=False, file_issues=False)
+            self.assertIn("summary", res)
+
+    def test_macos_swap_threshold_and_external_spotlight_findings(self):
+        from disk_os.autopilot import _macos_external_spotlight_volumes, optimize_audit
+
+        vols = self.home / "Volumes"
+        (vols / "SISO-STORAGE-VAULT").mkdir(parents=True)
+        (vols / "OTHER-VOL").mkdir(parents=True)
+        (vols / ".timemachine").mkdir(parents=True)
+        (vols / "Macintosh HD").symlink_to(self.home)
+
+        def fake_mdutil(cmd, **_kwargs):
+            text = "Indexing enabled.\n" if cmd[-1].endswith("SISO-STORAGE-VAULT") else "Indexing disabled.\n"
+            return type("R", (), {"stdout": text, "returncode": 0})()
+
+        fake_health = type("H", (), {"engine": "apfs", "df_free_bytes": 50 * 1024**3, "mount": "/"})()
+        fake_engine = type("E", (), {"fs_health": staticmethod(lambda _p: fake_health)})()
+        with (
+            patch("disk_os.autopilot.platform.system", return_value="Darwin"),
+            patch("disk_os.autopilot.detect_engine", return_value=fake_engine),
+        ):
+            with patch("disk_os.autopilot.subprocess.run", side_effect=fake_mdutil):
+                self.assertEqual(_macos_external_spotlight_volumes(str(vols)), [str(vols / "SISO-STORAGE-VAULT")])
+            with (
+                patch("disk_os.autopilot._macos_vm_swap_bytes", return_value=int(3.5 * 1024**3)),
+                patch("disk_os.autopilot._macos_external_spotlight_volumes", return_value=[str(vols / "SISO-STORAGE-VAULT")]),
+            ):
+                fps = {f["fingerprint"] for f in optimize_audit(Policy(policy_source="test"))["findings"]}
+                self.assertIn("kernel:macos-swap-pressure", fps)
+                self.assertIn("kernel:external-spotlight:SISO-STORAGE-VAULT", fps)
+            with (
+                patch("disk_os.autopilot._macos_vm_swap_bytes", return_value=2 * 1024**3),
+                patch("disk_os.autopilot._macos_external_spotlight_volumes", return_value=[]),
+            ):
+                fps = {f["fingerprint"] for f in optimize_audit(Policy(policy_source="test"))["findings"]}
+                self.assertNotIn("kernel:macos-swap-pressure", fps)
+                self.assertNotIn("kernel:external-spotlight:SISO-STORAGE-VAULT", fps)
 
 
 if __name__ == "__main__":

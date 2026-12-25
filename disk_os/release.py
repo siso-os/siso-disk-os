@@ -25,6 +25,8 @@ def manifest(root: Path = ROOT) -> dict:
         if installed["artifact_sha256"] != sha:
             raise ValueError("installed Disk OS payload differs from release manifest")
         commit = installed["source_commit"]
+    elif (root / "DEPLOYED.json").is_file():  # a deployer's copy has no git, and says where it came from
+        commit = str(json.loads((root / "DEPLOYED.json").read_text()).get("commit"))
     else:
         git = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
                              capture_output=True, text=True, timeout=5)

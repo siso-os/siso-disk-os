@@ -137,6 +137,7 @@ def open_or_bump_issue(
             if row.get("status") == "open" and row.get("fingerprint") == fp:
                 row["seen_count"] = int(row.get("seen_count", 1)) + 1
                 row["last_seen_ts"] = now
+                row["title"] = title  # its numbers say what holds now, not what held when it opened
                 if _SEV_RANK.get(sev, 1) > _SEV_RANK.get(str(row.get("severity", "INFO")).upper(), 0):
                     row["severity"] = sev
                 if detail:
@@ -193,12 +194,32 @@ def solve_issue(
     raise KeyError(f"issue not found: {issue_id}")
 
 
+def unreported_issues(local_path: str | None = None, seen: int = 5, again_s: float = 7 * 86400.0, limit: int = 15) -> list[dict[str, Any]]:
+    """Open issues of this machine that keep coming back or are severe, and were not told in the last week. Worst first."""
+    now = time.time()
+    rows = [r for r in _read_jsonl(local_path or default_local_issues_path())
+            if r.get("status") == "open" and now - r.get("reported_ts", 0) > again_s
+            and (_SEV_RANK.get(str(r.get("severity")).upper(), 1) >= 2 or int(r.get("seen_count", 1)) >= seen)]
+    rows.sort(key=lambda r: (-_SEV_RANK.get(str(r.get("severity")).upper(), 1), -int(r.get("seen_count", 1))))
+    return rows[:limit]
+
+
+def mark_reported(ids: list[str], local_path: str | None = None) -> None:
+    lp = local_path or default_local_issues_path()
+    with _jsonl_lock(lp):
+        rows = _read_jsonl(lp)
+        for row in rows:
+            if row.get("id") in ids:
+                row["reported_ts"] = int(time.time())
+        _write_jsonl_atomic(lp, rows)
+
+
 def auto_resolve_cleared_fingerprints(
     active_fingerprints: set[str],
     managed_prefixes: tuple[str, ...] = ("kernel:", "optimize:", "sqlite:"),
     local_path: str | None = None,
 ) -> list[str]:
-    """Resolve previously open autopilot alerts whose condition no longer fires (never closes human issues)."""
+    """Resolve open alerts of the autopilot or the guard whose condition no longer fires (never closes human issues)."""
     lp = local_path or default_local_issues_path()
     now = int(time.time())
     resolved: list[str] = []
@@ -209,7 +230,7 @@ def auto_resolve_cleared_fingerprints(
             fp = str(row.get("fingerprint", ""))
             if (
                 row.get("status") == "open"
-                and row.get("opened_by") == "autopilot"
+                and row.get("opened_by") in ("autopilot", "guard")
                 and fp.startswith(managed_prefixes)
                 and fp not in active_fingerprints
             ):

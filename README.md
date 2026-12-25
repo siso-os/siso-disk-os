@@ -21,7 +21,7 @@ Agents are going to run a lot of the world's businesses. They'll need software t
 
 | | Disk OS |
 |---|---|
-| **Where it fits** | One of seven tools in Agent Kit, which makes the agents good. |
+| **Where it fits** | One of eight tools in Agent Kit, which makes the agents good. |
 | **Today** | Shows what's filling a disk in milliseconds, frees the space without touching your work, and can undo a cleanup for 24 hours. |
 | **At 100 times the size** | A thousand agents share the same machines, and none of them can hurt another's work. |
 | **The impossible job** | Computers that look after themselves, however many agents are using them. |

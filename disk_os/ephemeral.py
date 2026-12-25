@@ -17,14 +17,19 @@ directories whose children are single sessions. A session is reaped only when:
 Every file that would be gone for good is kept in a per-session tar.gz beside the reaped
 dirs, so the reap never crosses a seat's wall: all but dependencies, builds, caches and what
 a remote holds. When large ones (1 MiB and more) are over half the session, it stays.
+
+Under the policy's `rescue_sessions`, a session held only for unsaved git work goes too once it has been idle for
+`RESCUE_IDLE_H`: that work is packed beside the reaped dirs, and the pack is restored once before anything is removed.
 """
 from __future__ import annotations
 
 import contextlib
 import glob
 import os
+import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import time
 from typing import Any
@@ -42,6 +47,10 @@ NOTES_DIRNAME = ".siso-notes"
 # Never a session: quarantine slots (a scratch root may also be an ephemeral root) and other tool dirs.
 RESERVED_CHILDREN = frozenset({NOTES_DIRNAME, ".siso-quarantine"})
 NOTE_MAX_BYTES = 1024 * 1024
+RESCUE_IDLE_H = 72.0
+RESCUE_BUDGET_S = 300.0  # A run starts no new pack after this long.
+LIVE_REFRESH_S = 1.0  # Throttle macOS lsof refreshes inside the deletion loop.
+RESCUABLE = ("dirty-tracked-changes", "untracked-files", "stash-entries", "unpushed-commits", "commits-without-remote")
 # Dirs whose mtimes reflect installs/builds, not a person's or agent's work. The last two rows: a test browser's caches.
 BULK_DIRS = frozenset(
     {"node_modules", ".git", ".next", "dist", "target", ".turbo", ".pnpm-store", ".venv", "build", ".cache", "__pycache__",
@@ -225,6 +234,47 @@ def _keep_notes(session: str, notes: list[str]) -> str | None:
     return dest
 
 
+def _copies_elsewhere(repo: str, session: str) -> bool:
+    """Whether a working copy outside the session keeps its history in this repo, or one that does cannot be ruled out."""
+    listed = _git(repo, "worktree", "list", "--porcelain")
+    copies = [os.path.realpath(row[9:]) for row in listed.splitlines() if row.startswith("worktree ")]
+    return not copies or any(os.path.isdir(c) and not (c + os.sep).startswith(session + os.sep) for c in copies)
+
+
+def _rescue(session: str, st: os.stat_result, policy: Policy, live: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    """Pack what exists only in this session's repos beside the reaped dirs, and restore the pack once to prove it."""
+    from disk_os import scratch  # It imports this module.
+
+    found = scratch.inspect_entry(session, st.st_dev, time.time() - RESCUE_IDLE_H * 3600.0)
+    if found["hold"]:
+        return {"ok": False, "reason": found["hold"]}
+    proofs = []
+    for repo in found["repos"]:
+        linked = os.path.isfile(os.path.join(repo, ".git"))
+        if linked and _git(repo, "rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes") != "0":
+            return {"ok": False, "reason": "commits-on-no-branch"}
+        if not linked and _copies_elsewhere(repo, session):
+            return {"ok": False, "reason": "working-copies-elsewhere"}
+        proof = scratch.repo_proof(repo, policy, live)
+        if linked:  # Its history is in a repo elsewhere, under a name, and stays there. Only its files need the pack.
+            proof["live_local"] = sorted({*proof["live_local"], *proof["refs"].values(), proof["head"]})
+        proofs.append(proof)
+    cap = found["bytes"] // 2  # A pack nearly as large as the session frees nothing.
+    if dry_run:
+        loose = 0
+        for f in found["loose"]:
+            try:
+                loose += os.lstat(f).st_size
+            except OSError:
+                continue
+        fits = scratch.estimate_pack_bytes(proofs, loose) <= cap
+        return {"ok": fits, "reason": "rescue-over-cap", "bytes": found["bytes"], "pack": None}
+    keep = os.path.join(os.path.dirname(session), NOTES_DIRNAME)
+    os.makedirs(keep, mode=0o700, exist_ok=True)
+    dest = scratch.unique_dir(keep, f"{os.path.basename(session)}.rescue")
+    return {**scratch.rescue_and_verify(session, proofs, found["loose"], dest, cap), "bytes": found["bytes"]}
+
+
 def discover_sessions(policy: Policy) -> list[str]:
     sessions: list[str] = []
     # INV-24 takes precedence over L1 ephemeral reaping: any container declared in `scratch_roots`
@@ -258,9 +308,14 @@ def prune_ephemeral_sessions(
     my_uid = os.getuid()
     service_refs = discover_service_referenced_paths()
     live = discover_live_proc_paths()
+    live_refreshed_at = time.monotonic()
+    leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
     pruned: list[dict[str, Any]] = []
     held: list[dict[str, str]] = []
     reclaimed = 0
+    containers = {os.path.realpath(c) for pattern in policy.rescue_sessions for c in glob.glob(os.path.expanduser(pattern))}
+    remotes: dict[str, Any] = {}
+    stop = time.monotonic() + RESCUE_BUDGET_S
 
     for session in discover_sessions(policy):
         real = os.path.realpath(session)
@@ -285,25 +340,40 @@ def prune_ephemeral_sessions(
         if any(p == real or p.startswith(real + os.sep) for p in service_refs):
             held.append({"path": session, "reason": "service-referenced"})
             continue
-        if store.active_owners_for_path(real):
+        if (leased is None or any(real == lp or real.startswith(lp + os.sep) or lp.startswith(real + os.sep) for lp in leased)) and store.active_owners_for_path(real):
             held.append({"path": session, "reason": "active-lease"})
             continue
 
         hold, size, notes = _inspect_session(real, st.st_dev, cutoff)
         if hold == "recent-activity":
             continue
+        kept: str | None = None
+        rescued = bool(hold and hold.split(":", 1)[0] in RESCUABLE and os.path.dirname(real) in containers
+                       and time.monotonic() < stop)
+        if rescued:
+            pack = _rescue(real, st, policy, remotes, dry_run)
+            if not pack["ok"]:
+                if pack["reason"] != "recent-activity":
+                    hold = f"{hold} ({pack['reason']})"
+                rescued = False
+            else:
+                hold, size, notes, kept = None, pack["bytes"], [], pack["pack"]
         if hold:
             held.append({"path": session, "reason": hold})
             continue
 
-        kept: str | None = None
         if not dry_run:
-            # Re-check liveness right before the irreversible step.
-            if any(p == real or p.startswith(real + os.sep) for p in discover_live_proc_paths()):
+            # Re-check liveness right before the irreversible step (throttled on macOS to avoid per-dir lsof storms).
+            if sys.platform != "darwin" or (time.monotonic() - live_refreshed_at) >= LIVE_REFRESH_S:
+                live = discover_live_proc_paths()
+                live_refreshed_at = time.monotonic()
+            if any(p == real or p.startswith(real + os.sep) for p in live):
                 held.append({"path": session, "reason": "live-process"})
+                if rescued and kept:
+                    shutil.rmtree(kept, ignore_errors=True)
                 continue
             try:
-                kept = _keep_notes(real, notes)
+                kept = kept or _keep_notes(real, notes)
                 safe_rmdir_beneath(os.path.dirname(real), os.path.basename(real), st.st_dev, st.st_ino)
             except (OSError, FsOpError, tarfile.TarError) as exc:
                 held.append({"path": session, "reason": f"reap-failed:{exc}"})
@@ -313,18 +383,18 @@ def prune_ephemeral_sessions(
                 action="REAP_EPHEMERAL_SESSION",
                 level="L1",
                 path=real,
-                dest_kind="notes-tarball" if kept else "dropped-scratch",
+                dest_kind="rescue-pack" if rescued else "notes-tarball" if kept else "dropped-scratch",
                 dest_ref=kept,
                 proofs=[
                     {"check": "declared-ephemeral-root"},
                     {"check": "idle-gt-hours", "hours": min_idle_hours},
-                    {"check": "git-clean-and-pushed"},
+                    {"check": "rescue-restored-once" if rescued else "git-clean-and-pushed"},
                     {"check": "zero-live-lease-service-sensitive"},
                     {"check": "notes-kept", "count": len(notes)},
                 ],
             )
         reclaimed += size
-        pruned.append({"path": session, "bytes": size, "notes": len(notes), "kept": kept})
+        pruned.append({"path": session, "bytes": size, "notes": len(notes), "kept": kept, "rescued": rescued})
 
     return {
         "dry_run": dry_run,

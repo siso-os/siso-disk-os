@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 from typing import Any
+from urllib.parse import quote
 
 from disk_os.fs_ops import statx_info
 
@@ -71,6 +72,24 @@ def is_pid_alive(pid: int | None, boot_id: str | None, expected_ticks: int | Non
         return False
 
 
+def _lease_row_is_live(
+    pid: Any,
+    boot_id: str | None,
+    ticks: Any,
+    ttl_s: Any,
+    heartbeat_at: Any,
+    now: int,
+    has_proc: bool,
+) -> bool:
+    ttl_alive = now <= int(heartbeat_at) + int(ttl_s)
+    if pid is not None:
+        pid_ok = is_pid_alive(int(pid), boot_id, int(ticks) if ticks is not None else None)
+        # On Linux with /proc start-ticks we can verify exact PID identity; on non-Linux without
+        # start-ticks, treat alive if kill(pid, 0) succeeds and within TTL (fail closed while live).
+        return pid_ok and (has_proc or ttl_alive)
+    return ttl_alive
+
+
 def _workspace_id(dev: int, ino: int, btime_ns: str | None, real_path: str) -> str:
     seed = f"{dev}:{ino}:{btime_ns or 'nobtime'}:{real_path}"
     return "ws_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
@@ -98,6 +117,12 @@ class LeaseStore:
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    def _connect_ro(self) -> sqlite3.Connection | None:
+        if not os.path.exists(self.db_path):
+            return None
+        uri = f"file:{quote(self.db_path, safe='/')}?mode=ro"
+        return sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
 
     def _init_schema(self) -> None:
         conn = self._connect()
@@ -312,27 +337,68 @@ class LeaseStore:
             "FROM leases WHERE workspace_id=? AND active=1",
             (ws_id,),
         ).fetchall()
+        has_proc = os.path.isdir("/proc")
         live = 0
         for tok, pid, bid, ticks, ttl_s, hb in rows:
-            ttl_alive = now <= int(hb) + int(ttl_s)
-            if pid is not None:
-                pid_ok = is_pid_alive(int(pid), bid, int(ticks) if ticks is not None else None)
-                # On Linux with /proc start-ticks we can verify exact PID identity; on non-Linux without
-                # start-ticks, treat alive if kill(pid, 0) succeeds and within TTL (fail closed while live).
-                if pid_ok and (os.path.isdir("/proc") or ttl_alive):
-                    live += 1
-                    continue
-                conn.execute("UPDATE leases SET active=0 WHERE token=?", (tok,))
-                continue
-            if ttl_alive:
+            if _lease_row_is_live(pid, bid, ticks, ttl_s, hb, now, has_proc):
                 live += 1
             else:
                 conn.execute("UPDATE leases SET active=0 WHERE token=?", (tok,))
         return live
 
+    def active_paths(self) -> set[str]:
+        """Return every currently live leased workspace path using a single read-only query."""
+        conn = self._connect_ro()
+        if conn is None:
+            return set()
+        now = int(time.time())
+        has_proc = os.path.isdir("/proc")
+        try:
+            rows = conn.execute(
+                "SELECT w.path, l.pid, l.boot_id, l.pid_start_ticks, l.ttl_s, l.heartbeat_at "
+                "FROM leases l JOIN workspaces w ON w.workspace_id = l.workspace_id "
+                "WHERE l.active = 1"
+            ).fetchall()
+        finally:
+            conn.close()
+        return {
+            r[0]
+            for r in rows
+            if _lease_row_is_live(r[1], r[2], r[3], r[4], r[5], now, has_proc)
+        }
+
     def active_owners_for_path(self, path: str) -> list[dict[str, Any]]:
         real_path = os.path.realpath(path)
         now = int(time.time())
+        has_proc = os.path.isdir("/proc")
+        ro_conn = self._connect_ro()
+        if ro_conn is None:
+            return []
+        try:
+            ro_rows = ro_conn.execute(
+                "SELECT l.token, l.owner_kind, l.owner_id, l.pid, l.boot_id, "
+                "l.pid_start_ticks, l.ttl_s, l.heartbeat_at "
+                "FROM leases l JOIN workspaces w ON w.workspace_id = l.workspace_id "
+                "WHERE w.path=? AND l.active=1",
+                (real_path,),
+            ).fetchall()
+        finally:
+            ro_conn.close()
+        if not ro_rows:
+            return []
+        if all(_lease_row_is_live(r[3], r[4], r[5], r[6], r[7], now, has_proc) for r in ro_rows):
+            return [
+                {
+                    "token": r[0],
+                    "owner_kind": r[1],
+                    "owner_id": r[2],
+                    "pid": r[3],
+                    "heartbeat_at": r[7],
+                    "ttl_s": r[6],
+                }
+                for r in ro_rows
+            ]
+
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")

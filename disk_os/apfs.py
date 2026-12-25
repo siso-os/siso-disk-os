@@ -30,8 +30,9 @@ class ApfsEngine:
                     fs_uuid = str(info["VolumeUUID"])
                 if info.get("APFSContainerSize"):
                     total = int(info["APFSContainerSize"])
-                if info.get("APFSContainerFree"):
-                    free = int(info["APFSContainerFree"])
+                container_free = info.get("APFSContainerFree")
+                if container_free is not None:
+                    free = int(container_free)
                     used = max(0, total - free)
         except (OSError, subprocess.SubprocessError, ValueError):
             pass

@@ -1,10 +1,12 @@
 """Strictly read-only scanner, worktree proof inspector, and SQLite index store."""
 from __future__ import annotations
 
+import bisect
 import concurrent.futures
 import contextlib
 import glob
 import json
+import logging
 import os
 import re
 import shutil
@@ -217,11 +219,24 @@ def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
     return (total, files, truncated)
 
 
-def discover_live_proc_paths() -> set[str]:
-    """Read-only scan of live process paths (/proc/*/cwd+exe+root+fd on Linux; lsof+ps on macOS)."""
+class ProbeError(RuntimeError):
+    """Raised when a strict live-process probe fails and safety cannot be assumed."""
+
+
+def _is_external_volume(path: str) -> bool:
+    return path == "/Volumes" or path.startswith("/Volumes/")
+
+
+def discover_live_proc_paths_checked() -> tuple[set[str], list[str]]:
+    """Read-only scan returning `(paths, errors)` so callers never mistake probe failure for empty."""
     live: set[str] = set()
+    errors: list[str] = []
     if os.path.isdir("/proc"):
-        for proc_dir in glob.glob("/proc/[0-9]*"):
+        proc_dirs = glob.glob("/proc/[0-9]*")
+        if not proc_dirs:
+            errors.append("proc:empty")
+            return live, errors
+        for proc_dir in proc_dirs:
             for link_name in ("cwd", "exe", "root"):
                 try:
                     p = os.path.realpath(os.readlink(os.path.join(proc_dir, link_name)))
@@ -238,7 +253,7 @@ def discover_live_proc_paths() -> set[str]:
                         pass
             except OSError:
                 pass
-        return live
+        return live, errors
 
     # macOS / BSD (P0-1): use lsof cwd+txt to see active shells/editors/dev servers sitting inside worktrees.
     home = os.path.expanduser("~")
@@ -250,18 +265,22 @@ def discover_live_proc_paths() -> set[str]:
             stderr=subprocess.DEVNULL,
             timeout=5.0,
         )
+        lsof_seen = False
         for line in out.splitlines():
             if line.startswith("n/"):
+                lsof_seen = True
                 p = line[1:].strip()
                 if len(p) > 4 and not p.startswith(("/System/", "/usr/", "/bin/", "/sbin/", "/Library/Frameworks/")):
                     live.add(p)
-                    if os.path.exists(p):
+                    if not _is_external_volume(p) and os.path.exists(p):
                         try:
                             live.add(os.path.realpath(p))
                         except OSError:
                             pass
-    except (OSError, subprocess.SubprocessError):
-        pass
+        if not lsof_seen:
+            errors.append("lsof:empty")
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"lsof:{type(exc).__name__}:{exc}")
 
     # Supplement with running process command-line arguments, minus siso-disk's own call chain: the caller's
     # `siso-disk quarantine <abs path>` argv (and the shell that ran it) named the path and refused every
@@ -270,9 +289,26 @@ def discover_live_proc_paths() -> set[str]:
         out = subprocess.check_output(
             ["ps", "-axo", "pid=,ppid=,args="], text=True, stderr=subprocess.DEVNULL, timeout=5.0
         )
-        live.update(_darwin_argv_paths(out, home))
-    except (OSError, subprocess.SubprocessError):
-        pass
+        if not out.strip():
+            errors.append("ps:empty")
+        else:
+            live.update(_darwin_argv_paths(out, home))
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"ps:{type(exc).__name__}:{exc}")
+    return live, errors
+
+
+def discover_live_proc_paths(strict: bool = False) -> set[str]:
+    """Read-only scan of live process paths (/proc/*/cwd+exe+root+fd on Linux; lsof+ps on macOS).
+
+    When `strict=True`, raises `ProbeError` if a probe command fails, times out, or returns empty output.
+    """
+    live, errors = discover_live_proc_paths_checked()
+    if errors:
+        detail = "; ".join(errors)
+        if strict:
+            raise ProbeError(f"live process probe failed: {detail}")
+        logging.getLogger(__name__).warning("discover_live_proc_paths incomplete: %s", detail)
     return live
 
 
@@ -314,7 +350,7 @@ def _darwin_argv_paths(ps_out: str, home: str, self_pids: set[int] | None = None
             p = m.group(1).rstrip("\"',;)>")
             if p.startswith(home + os.sep) or p.startswith("/Users/"):
                 found.add(p)
-                if os.path.exists(p):
+                if not _is_external_volume(p) and os.path.exists(p):
                     try:
                         found.add(os.path.realpath(p))
                     except OSError:
@@ -352,7 +388,7 @@ def discover_service_referenced_paths(home_dir: str | None = None, strict: bool 
             p = m.group(1).rstrip("\"',;)>")
             if len(p) > 4 and not p.startswith(("/usr/", "/bin/", "/sbin/", "/etc/", "/System/", "/Library/Frameworks/")):
                 refs.add(p)
-                if os.path.exists(p):
+                if not _is_external_volume(p) and os.path.exists(p):
                     try:
                         refs.add(os.path.realpath(p))
                     except OSError:
@@ -447,7 +483,10 @@ def _is_sensitive_ignored(relpath: str) -> bool:
 
 
 def estimate_hibernatable_bytes(
-    worktree: str, allowlist: tuple[str, ...], tracked_files: set[str], budget_s: float = 1.5
+    worktree: str,
+    allowlist: tuple[str, ...],
+    tracked_files: set[str] | list[str] | tuple[str, ...],
+    budget_s: float = 1.5,
 ) -> int:
     """Count bytes in allowlisted build dirs that hold zero tracked/secret/git files."""
     deadline = time.monotonic() + budget_s
@@ -457,17 +496,20 @@ def estimate_hibernatable_bytes(
     except OSError:
         return 0
 
+    allowset = set(allowlist)
+    tracked_sorted = sorted(tracked_files)
     for root, dirs, _files in os.walk(worktree, topdown=True, followlinks=False):
         if time.monotonic() > deadline:
             break
         dirs[:] = [d for d in dirs if d != ".git"]
-        matched = [d for d in dirs if d in allowlist]
+        matched = [d for d in dirs if d in allowset]
         for d in matched:
             dirs.remove(d)
             cand = os.path.join(root, d)
             rel_prefix = os.path.relpath(cand, worktree).replace(os.sep, "/") + "/"
-            # Refuse if any tracked file sits inside this directory.
-            if any(tf.startswith(rel_prefix) for tf in tracked_files):
+            # Refuse if any tracked file sits inside this directory (O(log N) bisect lookup).
+            idx = bisect.bisect_left(tracked_sorted, rel_prefix)
+            if idx < len(tracked_sorted) and tracked_sorted[idx].startswith(rel_prefix):
                 continue
             try:
                 if os.lstat(cand).st_dev != wt_dev:
@@ -944,9 +986,9 @@ SNAPSHOT_EVERY_S = 3600
 SNAPSHOT_MISSING_S = 3 * 3600
 
 
-def refresh_snapshot(policy: Policy, db_path: str, issues_path: str | None = None, lines: tuple[int, ...] = ()
-                     ) -> dict[str, Any]:
-    """Take a whole-disk snapshot when the newest is an hour old. With none for three hours, open an issue that says why.
+def refresh_snapshot(policy: Policy, db_path: str, issues_path: str | None = None, lines: tuple[int, ...] = (),
+                     every_s: float = SNAPSHOT_EVERY_S) -> dict[str, Any]:
+    """Take a whole-disk snapshot when the newest is `every_s` old, an hour unless told otherwise. With none for three hours, open an issue that says why.
     A quick scan in between is no whole one. One process at a time: two at once slow each other down.
 
     `space_fell`: free space fell under one of `lines` meanwhile, so cleaning is more urgent than measuring."""
@@ -964,7 +1006,7 @@ def refresh_snapshot(policy: Policy, db_path: str, issues_path: str | None = Non
                 alone.enter_context(run_lock(os.path.join(os.path.dirname(db_path), "survey.lock"), wait=False))
             except BlockingIOError as exc:
                 raise OSError("another process is taking one now") from exc
-            if age() < SNAPSHOT_EVERY_S:
+            if age() < every_s:
                 return out
             scan = run_scan(policy, db_path=db_path, fast=True, whole=True, lines=lines)
         out.update(taken=True, id=scan["snapshot_id"], seconds=scan["whole_disk_seconds"])

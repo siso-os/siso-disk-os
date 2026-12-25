@@ -72,3 +72,9 @@ siso-disk optimize-audit
 siso-disk autopilot            # dry-run preview
 siso-disk issue list --status open
 ```
+
+## A machine that takes no updates by itself
+
+`bin/push-release <ssh-host> <profile>` brings it to the release installed on this machine, and says `current` when it has that already.
+Put it in a timer: a copy made once by hand is old the next day. Then look at that machine's `policy.json`. A client profile starts with no
+`tmp_roots`, `compress_folders` or `finished_copies`, and without them every clean-up frees nothing.

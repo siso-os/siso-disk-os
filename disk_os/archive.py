@@ -18,6 +18,7 @@ from disk_os.fleet import LOCAL_ONLY, MANAGED_WORKSPACES, installed_profile
 from disk_os.house import TENANTS
 from disk_os.policy import Policy
 from disk_os.scanner import _is_sensitive_ignored
+from disk_os.scratch import _present_locally
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_DELTA_BYTES = 250 * 1024 * 1024
@@ -27,6 +28,21 @@ class ArchiveError(RuntimeError):
     def __init__(self, message: str, exit_code: int = 4) -> None:
         super().__init__(message)
         self.exit_code = exit_code
+
+
+class SecretFound(ArchiveError):
+    """The scan stopped a push. `files` names where, and is empty when the scan could not say. It never holds a value."""
+
+    def __init__(self, files: set[str]) -> None:
+        super().__init__("gitleaks detected secret in outgoing git history; push refused")
+        self.files = files
+
+
+def _flagged(report: Path) -> set[str]:
+    try:
+        return {row["File"] for row in json.loads(report.read_text(encoding="utf-8"))}
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
 
 
 def require_export(tenant: str, path: str, policy: Policy | None = None) -> None:
@@ -90,6 +106,15 @@ def _check_committed_lfs_and_gitlinks(repo: str, head_oid: str) -> tuple[list[st
     return (lfs_rules, gitlinks)
 
 
+def _nothing_there(path: str) -> bool:
+    try:
+        return not os.path.islink(path) and not os.listdir(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def archive_git_ref(
     repo_path: str,
     store: LeaseStore,
@@ -98,9 +123,12 @@ def archive_git_ref(
     slug: str | None = None,
     require_gitleaks: bool = True,
     *, policy: Policy | None = None, snapshot: str | None = None,
-    source: str | None = None,
+    source: str | None = None, public: str | None = None,
 ) -> dict[str, Any]:
-    """Push existing commits to pinned same-repo refs/archive/<date>-<slug> with live delta & fetch proof (INV-07)."""
+    """Push existing commits to pinned same-repo refs/archive/<date>-<slug> with live delta & fetch proof (INV-07).
+
+    What the repository `public` lists needs no measuring and no scan for secrets: it is on GitHub already.
+    """
     real_repo = os.path.realpath(repo_path)
     require_export(tenant, source or real_repo, policy)
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
@@ -127,6 +155,8 @@ def archive_git_ref(
         raise ArchiveError(
             f"Git LFS rules in committed tree ({len(lfs_rules)}); route LFS-backed checkout to Vault", 4
         )
+    # An empty submodule folder is only a pointer, and the commit holds that. One with files in it is work this would miss.
+    gitlinks = [name for name in gitlinks if not _nothing_there(os.path.join(source or real_repo, name))]
     if gitlinks:
         raise ArchiveError(f"repo contains {len(gitlinks)} committed submodule gitlink(s); hold/vault", 4)
 
@@ -135,17 +165,16 @@ def archive_git_ref(
         raise ArchiveError("submodule inspection failed or submodules present; refusing archive push", 4)
 
     # Query LIVE destination remote heads via ls-remote (never trust stale local remote-tracking refs!).
-    ls_live = _run(["git", "-C", real_repo, "--no-optional-locks", "ls-remote", "--heads", "--tags", remote_url])
-    if ls_live.returncode != 0:
-        raise ArchiveError("live ls-remote failed", 4)
-    live_remote_oids: list[str] = []
-    for line in ls_live.stdout.splitlines():
-        parts = line.split()
-        if parts and len(parts[0]) == 40:
-            # Keep only OIDs that exist locally so rev-list/gitleaks can exclude them cleanly.
-            chk = _run(["git", "-C", real_repo, "--no-optional-locks", "cat-file", "-e", f"{parts[0]}^{{commit}}"])
-            if chk.returncode == 0:
-                live_remote_oids.append(parts[0])
+    listed = ""
+    for one in filter(None, dict.fromkeys((remote_url, public))):
+        ls_live = _run(["git", "-C", real_repo, "--no-optional-locks", "ls-remote", "--heads", "--tags", one])
+        if ls_live.returncode == 0:
+            listed += ls_live.stdout
+        elif one == remote_url:
+            raise ArchiveError("live ls-remote failed", 4)
+        # An origin that is gone lists nothing, so all of its history is measured and scanned.
+    # Keep only OIDs that exist locally so rev-list/gitleaks can exclude them cleanly.
+    live_remote_oids = _present_locally(real_repo, {row.split("\t")[0] for row in listed.splitlines() if "\t" in row})
 
     rev_args = [head_oid]
     if live_remote_oids:
@@ -188,9 +217,9 @@ def archive_git_ref(
         config.write_text("[extend]\nuseDefault = true\n")
         gl = _run([gl_bin, "git", real_repo, f"--log-opts={rev_spec}", "--exit-code", "42",
                    "--no-banner", "--redact", "--config", str(config), "--ignore-gitleaks-allow",
-                   "--gitleaks-ignore-path", tmp], cwd=tmp)
+                   "--gitleaks-ignore-path", tmp, "--report-format", "json", "--report-path", str(Path(tmp, "found.json"))], cwd=tmp)
         if gl.returncode == 42:
-            raise ArchiveError("gitleaks detected secret in outgoing git history; push refused", 4)
+            raise SecretFound(_flagged(Path(tmp, "found.json")))
         if gl.returncode != 0:
             raise ArchiveError(f"gitleaks failed ({gl.returncode})", 4)
 
@@ -228,7 +257,8 @@ def archive_git_ref(
     # Independent verification: fresh empty temp repo fetch + exact OID readback!
     with tempfile.TemporaryDirectory(prefix="siso-disk-verify-") as tmp:
         _run(["git", "init", "-q", tmp])
-        ft = _run(["git", "-C", tmp, "fetch", "--depth=1", remote_url, archive_ref])
+        # GitHub refuses a push with a missing object, so for a snapshot the commit and its file list are proof enough.
+        ft = _run(["git", "-C", tmp, "fetch", "--depth=1", *(["--filter=blob:none"] if snapshot else []), remote_url, archive_ref])
         if ft.returncode != 0:
             raise ArchiveError("fresh-repo fetch verification failed", 4)
         fh = _run(["git", "-C", tmp, "rev-parse", "FETCH_HEAD"])
@@ -414,8 +444,11 @@ def vault_offload_restic(
     }
 
 
-def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved: list[str]) -> dict:
-    """Construct a snapshot in a disposable object store. Never write the live index, refs or objects."""
+def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved: list[str], to: str | None = None) -> dict:
+    """Construct a snapshot in a disposable object store. Never write the live index, refs or objects.
+
+    It goes to the copy's own origin, or to the repository `to`.
+    """
     repo = Path(path).resolve()
     require_export(tenant, str(repo), policy)
 
@@ -430,8 +463,9 @@ def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved
     head = git(repo, "rev-parse", "HEAD")
     objects = git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
     url = git(repo, "remote", "get-url", "--all", "origin")
+    # With `to` nothing goes to the origin, so an origin that is closed for pushes is no reason to refuse.
     if ("\n" in url or "\n" in objects or url.startswith("-")
-            or url != git(repo, "remote", "get-url", "--push", "--all", "origin")):
+            or not to and url != git(repo, "remote", "get-url", "--push", "--all", "origin")):
         raise ArchiveError("unpinned origin pushurl")
     if git(repo, "ls-files", "-u"):
         raise ArchiveError("unresolved index")
@@ -448,13 +482,17 @@ def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved
     with tempfile.TemporaryDirectory(prefix="disk-preserve-") as temp:
         tmp = Path(temp)
         git(tmp, "init", "-q")
-        git(tmp, "remote", "add", "origin", url)
+        git(tmp, "remote", "add", "origin", to or url)
         (tmp / ".git/objects/info/alternates").write_text(objects + "\n")
         env = {"GIT_INDEX_FILE": str(tmp / "snapshot.index"), "GIT_WORK_TREE": str(repo),
                "GIT_DIR": str(tmp / ".git"), "GIT_LITERAL_PATHSPECS": "1",
                "GIT_AUTHOR_NAME": "Disk OS", "GIT_AUTHOR_EMAIL": "local@invalid",
                "GIT_COMMITTER_NAME": "Disk OS", "GIT_COMMITTER_EMAIL": "local@invalid"}
-        git(repo, "read-tree", head, env=env)
+        # With the copy's own index git reads only what changed, and still knows what a sparse checkout left out.
+        index = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        if index.is_file():
+            shutil.copyfile(index, env["GIT_INDEX_FILE"])
+        git(repo, "read-tree", "--reset", head, env=env)
         git(repo, "add", "-u", "--", ".", env=env)
         if additions:
             git(repo, "add", "--", *sorted(additions), env=env)
@@ -464,5 +502,23 @@ def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved
             if _is_sensitive_ignored(name) or policy.classify(str(repo / name))[0] == "L0":
                 raise ArchiveError("sensitive tracked change")
         commit = git(repo, "commit-tree", tree, "-p", head, "-m", "Preserved working tree", env=env)
-        return archive_git_ref(str(tmp), store, tenant, slug=repo.name, policy=policy,
-                               snapshot=commit, source=str(repo))
+        return {"tree": tree, **archive_git_ref(str(tmp), store, tenant, slug=repo.name, policy=policy,
+                                                snapshot=commit, source=str(repo),
+                                                public=url if to else None)}
+
+
+def same_files(copy: str, tree: str) -> bool:
+    """Every file here that git does not ignore is what the saved tree holds, by content."""
+    with tempfile.TemporaryDirectory(prefix="disk-compare-") as temp:
+        top = _run(["git", "-C", copy, "--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-path", "objects", "HEAD"])
+        if top.returncode:
+            return False
+        objects, head = top.stdout.split("\n")[:2]
+        if _run(["git", "init", "-q", temp]).returncode:
+            return False
+        Path(temp, ".git/objects/info/alternates").write_text(objects + "\n")
+        env = {"GIT_INDEX_FILE": os.path.join(temp, "compare.index"), "GIT_WORK_TREE": copy, "GIT_DIR": os.path.join(temp, ".git")}
+        for step in (["read-tree", head], ["add", "-A", "--", "."]):
+            if _run(["git", "-C", copy, *step], env=env).returncode:
+                return False
+        return _run(["git", "-C", copy, "write-tree"], env=env).stdout.strip() == tree

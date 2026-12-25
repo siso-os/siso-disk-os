@@ -14,7 +14,7 @@ _siso_disk_wait() {
       *node*\ --test*|*-m\ unittest*|*pytest*|*vitest*|*playwright\ test*|*siso-test*|*tsgo*|tsc|tsc[\ \;]*|*[/\ \']tsc|*[/\ \']tsc[\ \'\;\)\|]*|*run-tests*|*check-all*|\
       *yarn\ test*|*yarn\ build*|*bun\ test*|*make\ test*|*npm\ test*|*npm\ run\ build*|*npm\ run\ check*|*npm\ run\ test*|*npm\ run\ type*|*npm\ run\ verify*|*xcodebuild*|\
       *cargo\ build*|*cargo\ test*|*cargo\ check*|*cargo\ clippy*|*go\ test*|*go\ build*|\
-      *siso.ts\ verify*|*siso.ts\ ship*|*siso.ts\ try*|*ops/ci/check*|*ops/ci/pretest*|*ops/bin/land*)
+      *siso.ts\ verify*|*siso.ts\ ship*|*siso.ts\ try*|*siso.ts\ check*|knip|knip\ *|*[/\ \']knip|*[/\ \']knip[\ \'\;\)\|]*|*ops/ci/check*|*ops/ci/pretest*|*bin/land|*bin/land[\ \'\;\)\|]*)
         # This line names the job: the next time, it claims what it took this time. Claude Code puts text around a command
         # that is new every time, and only what stands between counts. Never trim the whole text: bash 3.2 takes minutes.
         line="${line#*" && eval '"}"

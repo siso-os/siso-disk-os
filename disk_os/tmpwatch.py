@@ -34,7 +34,14 @@ from typing import Any
 from disk_os.fs_ops import FsOpError, safe_rmdir_beneath
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
-from disk_os.scanner import _bounded_tree_size, _is_sensitive_ignored, discover_live_proc_paths
+from disk_os.scanner import (
+    _bounded_tree_size,
+    _darwin_argv_paths,
+    _is_sensitive_ignored,
+    discover_live_proc_paths,
+    discover_service_referenced_paths,
+)
+_SCANNER_DISCOVER_LIVE = discover_live_proc_paths
 from disk_os.scratch import (
     git_run,
     house_for_path,
@@ -54,10 +61,36 @@ CHROMIUM_GLOB = "org.chromium.*"
 AGE_GATES_H = {"cache": 12.0, "spool": 4.0, "fixture": 4.0, "ephemeral_harness": 0.5, "temp": 24.0}
 PRESSURE_GATES_H = {"cache": 1.0, "spool": 2.0, "fixture": 2.0, "ephemeral_harness": 0.25, "temp": 24.0}
 PERSISTENT_GATE_H = 72.0
+# A disk below its floor: a persistent root waits as long as a system one does otherwise, and there a day becomes 6 hours.
+SHORT_GATES_H = {**AGE_GATES_H, "cache": 4.0, "temp": 6.0}
+# A folder with a name somebody chose. The system's own temp root is emptied at each restart, so on a disk below its floor
+# a large one may go from there too, with the proof or the rescue copy that any other needs.
+NAMED, NAMED_GATE_H, NAMED_FROM = "named", 6.0, 20 * 1024 * 1024
+ORPHAN, ORPHAN_PER_RUN = "orphan", 50
+SESSIONS = ("claude-*", "codex-*", "com.apple.*", "cc-*")
 TEMP_PER_RUN = 200  # each may need a rescue copy, so a backlog goes over several runs
 ENTRY_RESCUE_CAP = 50 * 1024 * 1024
 RUN_RESCUE_CAP = 1024 * 1024 * 1024
 BROWSER_COMMS = frozenset({"chrome", "chromium", "chromium-browse", "brave", "msedge", "vivaldi-bin", "opera", "thorium"})
+_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".schema")
+_EXTRA_SENSITIVE_SUFFIXES = (
+    ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
+    ".db-wal", ".db-shm", ".db-journal",
+)
+
+
+def is_sensitive_filename(name: str) -> bool:
+    """True for secret/database filenames including `.env*`, `.sqlite*` (db/wal/shm/journal), `.db`, `.pem`, `.key`."""
+    if _is_sensitive_ignored(name):
+        return True
+    base = os.path.basename(name.rstrip("/"))
+    low = base.lower()
+    if low.endswith(_TEMPLATE_SUFFIXES):
+        return False
+    if low.startswith(".env"):
+        return True
+    return low.endswith(_EXTRA_SENSITIVE_SUFFIXES)
 
 
 def _current_uid() -> int:
@@ -159,8 +192,10 @@ def max_used_pct(healths: list[dict[str, Any]]) -> float | None:
     return max(vals) if vals else None
 
 
-def _proc_maps_paths(prefixes: tuple[str, ...]) -> set[str]:
-    """Files under `prefixes` that any process has memory-mapped (a closed fd can still pin a mapping)."""
+def _proc_maps_paths(prefixes: tuple[str, ...]) -> set[str] | None:
+    """Files under `prefixes` that any process has memory-mapped (a closed fd can still pin a mapping).
+
+    Returns `None` on macOS if `lsof` fails or times out so mutating callers can fail closed (INV-10)."""
     found: set[str] = set()
     if not prefixes:
         return found
@@ -183,28 +218,87 @@ def _proc_maps_paths(prefixes: tuple[str, ...]) -> set[str]:
     if platform.system() == "Darwin":
         lsof = shutil.which("lsof") or "/usr/sbin/lsof"
         try:
-            out = subprocess.check_output(
+            proc = subprocess.run(
                 [lsof, "-nP", "-a", "-u", str(os.getuid()), "-d", "txt", "-Fn"],
+                capture_output=True,
                 text=True,
-                stderr=subprocess.DEVNULL,
                 timeout=5.0,
+                check=False,
             )
-            for line in out.splitlines():
-                if not line.startswith("n/"):
-                    continue
-                p = line[1:].strip()
-                if p.startswith(prefixes):
-                    found.add(p)
-                    continue
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode not in (0, 1):
+            return None
+        for line in (proc.stdout or "").splitlines():
+            if not line.startswith("n/"):
+                continue
+            p = line[1:].strip()
+            if p.startswith(prefixes):
+                found.add(p)
+                continue
+            try:
+                rp = os.path.realpath(p)
+            except OSError:
+                continue
+            if rp.startswith(prefixes):
+                found.add(rp)
+        return found
+    return found
+
+
+def collect_live_and_mapped_paths(prefixes: tuple[str, ...]) -> tuple[set[str], bool]:
+    """Return `(paths, ok)` combining live proc paths and mapped files with a single `lsof` call on macOS."""
+    if os.path.isdir("/proc"):
+        maps = _proc_maps_paths(prefixes)
+        return (discover_live_proc_paths() | (maps or set()), maps is not None)
+    if platform.system() == "Darwin" and discover_live_proc_paths is _SCANNER_DISCOVER_LIVE:
+        lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+        try:
+            proc = subprocess.run(
+                [lsof, "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-Fn"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return (set(), False)
+        if proc.returncode not in (0, 1):
+            return (set(), False)
+        live: set[str] = set()
+        sys_skip = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/Frameworks/")
+        for line in (proc.stdout or "").splitlines():
+            if not line.startswith("n/"):
+                continue
+            p = line[1:].strip()
+            in_pref = bool(prefixes) and p.startswith(prefixes)
+            if in_pref or (len(p) > 4 and not p.startswith(sys_skip)):
+                live.add(p)
+                if in_pref or os.path.exists(p):
+                    try:
+                        live.add(os.path.realpath(p))
+                    except OSError:
+                        pass
+            elif prefixes:
                 try:
                     rp = os.path.realpath(p)
                 except OSError:
                     continue
                 if rp.startswith(prefixes):
-                    found.add(rp)
+                    live.add(rp)
+        try:
+            out = subprocess.check_output(
+                ["ps", "-axo", "pid=,ppid=,args="], text=True, stderr=subprocess.DEVNULL, timeout=5.0
+            )
+            live.update(_darwin_argv_paths(out, os.path.expanduser("~")))
         except (OSError, subprocess.SubprocessError):
             pass
-    return found
+        return (live, True)
+    live = discover_live_proc_paths()
+    maps = _proc_maps_paths(prefixes)
+    if maps is None:
+        return (live, False)
+    return (live | maps, True)
 
 
 def _live_browser_running() -> bool:
@@ -293,7 +387,12 @@ def classify_entry(name: str, policy: Policy) -> str | None:
 
 
 def inspect_tmp_entry(
-    path: str, root_dev: int, regenerable: set[str], *, allow_ephemeral_harness: bool = False
+    path: str,
+    root_dev: int,
+    regenerable: set[str],
+    *,
+    allow_ephemeral_harness: bool = False,
+    strict_orphan: bool = False,
 ) -> dict[str, Any]:
     """Walk one entry: hold reason, bytes, newest mtime, git repos, and files that are neither regenerable
     nor inside a repo (the ones that need a blob check)."""
@@ -307,7 +406,7 @@ def inspect_tmp_entry(
     if not stat_mod.S_ISDIR(st.st_mode):
         if not (stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode)):
             return {**res, "hold": "special-file"}
-        if _is_sensitive_ignored(os.path.basename(path)):
+        if (is_sensitive_filename if strict_orphan else _is_sensitive_ignored)(os.path.basename(path)):
             return {**res, "hold": "sensitive-file"}
         return {**res, "bytes": st.st_size, "newest": st.st_mtime,
                 "files": [path] if stat_mod.S_ISREG(st.st_mode) else []}
@@ -324,9 +423,10 @@ def inspect_tmp_entry(
     for cur, dirs, fnames in os.walk(path, topdown=True, followlinks=False, onerror=_on_err):
         rel_parts = os.path.relpath(cur, path).split(os.sep)
         in_regen = any(p in regenerable for p in rel_parts)
-        if not in_regen and (".git" in dirs or ".git" in fnames):
+        if (strict_orphan or not in_regen) and (".git" in dirs or ".git" in fnames):
             repos.append(cur)
         under_repo = any(cur == r or cur.startswith(r + os.sep) for r in repos)
+        dir_set = set(dirs)
         for name in dirs + fnames:
             fp = os.path.join(cur, name)
             try:
@@ -341,11 +441,14 @@ def inspect_tmp_entry(
             if est.st_dev != root_dev:
                 return {**res, "hold": "nested-mount"}
             newest = max(newest, est.st_mtime)
-            if name in dirs:
+            if name in dir_set:
                 continue
             if not (stat_mod.S_ISREG(mode) or stat_mod.S_ISLNK(mode)):
                 return {**res, "hold": "contains-special-file"}
-            if not in_regen and not allow_ephemeral_harness and _is_sensitive_ignored(name):
+            if strict_orphan:
+                if is_sensitive_filename(name):
+                    return {**res, "hold": f"sensitive-file:{name}"}
+            elif not in_regen and not allow_ephemeral_harness and _is_sensitive_ignored(name):
                 return {**res, "hold": f"sensitive-file:{name}"}
             total += est.st_size
             if stat_mod.S_ISREG(mode) and not in_regen and not under_repo and name not in regenerable:
@@ -477,17 +580,21 @@ def sweep_tmp(
     entry_cap: int = ENTRY_RESCUE_CAP,
     run_cap: int = RUN_RESCUE_CAP,
     preview: bool = False,
+    short: bool = False,
 ) -> dict[str, Any]:
-    """One INV-25 pass over `tmp_roots`. `pressure=True` lowers the gates and skips persistent roots.
+    """One INV-25 pass over `tmp_roots`. `pressure=True` lowers the gates and skips persistent roots. `short` is a disk
+    below its floor: shorter waits everywhere, and large folders with chosen names go from the system's temp root too.
     `preview=True` (plan) never runs git, network or hashing: candidates are listed before any rescue check."""
     if preview and apply:
         raise ValueError("preview is read-only")
     now = time.time() if now is None else now
     my_uid = _current_uid()
     real_roots = tuple(os.path.realpath(r) for r in policy.tmp_roots if os.path.isdir(r) and not os.path.islink(r))
-    live = discover_live_proc_paths() | _proc_maps_paths(tuple(r + os.sep for r in real_roots))
+    live, live_ok = collect_live_and_mapped_paths(tuple(r + os.sep for r in real_roots))
     live_ts = time.monotonic()
     browser: bool | None = None
+    services: set[str] | None = None
+    leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
     house = rescue_house(policy)
     date = time.strftime("%Y-%m-%d", time.localtime(now))
     ls_cache: dict[str, set[str] | None] = {}
@@ -501,6 +608,7 @@ def sweep_tmp(
     held_reasons: dict[str, int] = {}
     held_bytes = 0
     run_rescued = 0
+    orphan_seen = 0
     size_deadline = time.monotonic() + 1.0
     roots_out: list[dict[str, Any]] = []
 
@@ -524,6 +632,7 @@ def sweep_tmp(
 
     for real_root in real_roots:
         kind = root_kind(real_root)
+        emptied = kind == "os_tmp" or real_root.startswith(os.path.realpath(os.path.expanduser("~/.cache")) + os.sep)
         if pressure and kind != "tmpfs":
             roots_out.append({"root": real_root, "kind": kind, "swept": False, "reason": "persistent-never-pressure-swept"})
             continue
@@ -532,6 +641,11 @@ def sweep_tmp(
             c: (base_gates[c] if (kind in ("tmpfs", "os_tmp") or c == "ephemeral_harness") else PERSISTENT_GATE_H)
             for c in AGE_GATES_H
         }
+        if short:
+            gates.update(SHORT_GATES_H if emptied else AGE_GATES_H if kind == "persistent" else {})
+        gates[NAMED] = NAMED_GATE_H
+        if kind == "persistent" and not pressure and policy.var_tmp_orphan_days >= 7.0:
+            gates[ORPHAN] = policy.var_tmp_orphan_days * 24.0
         roots_out.append({"root": real_root, "kind": kind, "swept": True, "gates_h": gates})
         try:
             root_st = os.lstat(real_root)
@@ -567,17 +681,37 @@ def sweep_tmp(
                 continue
             # The name and the entry's own time cost nothing, and settle most of the thousands of entries here.
             cls = classify_entry(name, policy)
+            if (cls is None and short and emptied and stat_mod.S_ISDIR(st.st_mode)
+                    and not any(fnmatch.fnmatchcase(name, pat) for pat in SESSIONS)):
+                cls = NAMED
+            elif (cls is None and kind == "persistent" and not pressure and policy.var_tmp_orphan_days >= 7.0
+                    and stat_mod.S_ISDIR(st.st_mode) and not stat_mod.S_ISLNK(st.st_mode)
+                    and not any(fnmatch.fnmatchcase(name, pat) for pat in SESSIONS)
+                    and policy.classify(path)[0] != "L0"):
+                cls = ORPHAN
             if cls is None:
                 _hold(path, "unknown-class")
                 continue
             if (now - st.st_mtime) / 3600.0 < gates[cls]:
                 _hold(path, f"age-gate:{cls}<{gates[cls]:g}h")
                 continue
+            if not live_ok:
+                _hold(path, "live-probe-unavailable")
+                continue
             if _hit(path, live):
                 _hold(path, "live-process")
                 continue
-            if store is not None and store.active_owners_for_path(path):
+            if store is not None and (leased is None or any(path == lp or path.startswith(lp + os.sep) or lp.startswith(path + os.sep) for lp in leased)) and store.active_owners_for_path(path):
                 _hold(path, "active-lease")
+                continue
+            if cls in (NAMED, ORPHAN):
+                if services is None:  # a service may say /tmp for /private/tmp
+                    services = {os.path.realpath(ref) for ref in discover_service_referenced_paths()}
+                if _hit(path, services):
+                    _hold(path, "a-service-names-it")
+                    continue
+            if cls == ORPHAN and orphan_seen >= ORPHAN_PER_RUN:
+                _hold(path, "next-run")
                 continue
             if cls == "temp" and sum(row[3] == "temp" for row in candidates) >= TEMP_PER_RUN:
                 _hold(path, "next-run")
@@ -586,7 +720,11 @@ def sweep_tmp(
                 _hold(path, "live-owner-or-pg")
                 continue
             insp = inspect_tmp_entry(
-                path, root_st.st_dev, regenerable, allow_ephemeral_harness=(cls == "ephemeral_harness")
+                path,
+                root_st.st_dev,
+                regenerable,
+                allow_ephemeral_harness=(cls == "ephemeral_harness"),
+                strict_orphan=(cls == ORPHAN),
             )
             if insp["hold"]:
                 _hold(path, insp["hold"])
@@ -595,6 +733,11 @@ def sweep_tmp(
             if age_h < gates[cls]:
                 _hold(path, f"age-gate:{cls}<{gates[cls]:g}h", insp["bytes"])
                 continue
+            if cls == NAMED and insp["bytes"] < NAMED_FROM:
+                _hold(path, "unknown-class", insp["bytes"])
+                continue
+            if cls == ORPHAN:
+                orphan_seen += 1
             candidates.append((name, path, st, cls, insp, age_h))
 
         # Phase 2: batch-check all candidate loose files once against rescue_object_stores (O(stores), not O(entries*stores)).
@@ -602,7 +745,7 @@ def sweep_tmp(
         if not preview and candidates:
             all_files = [
                 f for _, _, _, cls, insp, _ in candidates
-                if cls not in ("cache", "ephemeral_harness") for f in insp["files"]
+                if cls not in ("cache", "ephemeral_harness", ORPHAN) for f in insp["files"]
             ]
             if all_files:
                 unknown_set = _unknown_blobs_set(all_files, policy.rescue_object_stores)
@@ -611,7 +754,7 @@ def sweep_tmp(
             rescue_rec: dict[str, Any] = {}
             if preview:
                 pass  # plan: candidates only, the rescue verdict needs `siso-disk tmp`
-            elif cls in ("cache", "ephemeral_harness"):
+            elif cls in ("cache", "ephemeral_harness", ORPHAN):
                 if insp["repos"]:
                     _hold(path, f"{cls}-contains-git-checkout", insp["bytes"])
                     continue
@@ -671,8 +814,11 @@ def sweep_tmp(
 
             if apply:
                 if time.monotonic() - live_ts >= 1.0:
-                    live = discover_live_proc_paths() | _proc_maps_paths(tuple(r + os.sep for r in real_roots))
+                    live, live_ok = collect_live_and_mapped_paths(tuple(r + os.sep for r in real_roots))
                     live_ts = time.monotonic()
+                if not live_ok:
+                    _hold(path, "live-probe-unavailable", insp["bytes"])
+                    continue
                 if _hit(path, live):
                     _hold(path, "live-process", insp["bytes"])
                     continue

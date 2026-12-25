@@ -113,13 +113,19 @@ def _reusable(fd: int) -> bool:
 
 
 def _inspect(root: int) -> Pool:
-    # Bound directory work even if a broken install contains unexpected entries.
-    with os.scandir(root) as entries:
-        slots = set()
-        for entry in entries:
-            if entry.name not in _NAMES:
-                raise OSError("unexpected claim entry")
-            slots.add(int(entry.name))
+    # Btrfs lists a folder as it was when it was opened, which was before the wait for the lock. So open it again: a slot
+    # that somebody made in between would look free.
+    now = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
+    try:
+        # Bound directory work even if a broken install contains unexpected entries.
+        with os.scandir(now) as entries:
+            slots = set()
+            for entry in entries:
+                if entry.name not in _NAMES:
+                    raise OSError("unexpected claim entry")
+                slots.add(int(entry.name))
+    finally:
+        os.close(now)
     busy = set()
     damaged = set()
     jobs = disk = ram = floor = millicores = 0

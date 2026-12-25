@@ -186,9 +186,13 @@ def live(job: Workload, path: str, claims: Claims, cpu: dict[str, Any] | None, o
     return report
 
 
-def capacity(job: Workload, path: str, include_replay: bool) -> dict[str, Any]:
-    """Inspect without creating a claim. Replay remains independent of today's outstanding work."""
-    cpu = collect_cpu()  # A second long, so never under the lock. Other callers wait at most one second for it.
+def capacity(job: Workload, path: str, include_replay: bool, sample_cpu: bool = True) -> dict[str, Any]:
+    """Inspect without creating a claim. Replay remains independent of today's outstanding work.
+
+    sample_cpu=False skips the one-second processor sample for callers that read only disk and RAM. A job that states
+    processors is always sampled, so it never fits on an unknown processor count."""
+    # A second long, so never under the lock. Other callers wait at most one second for it.
+    cpu = collect_cpu() if sample_cpu or job.millicores else None
     try:
         with pool() as state:
             report = live(job, path, state.total, cpu)

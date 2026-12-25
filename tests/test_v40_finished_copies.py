@@ -24,7 +24,9 @@ from tests.test_v29_lifecycle import V29Base, age, git, write
 REAL_IN_USE, REAL_GIT = finished.in_use, finished.git_run
 
 
-class Finished(V29Base):
+class Copies(V29Base):
+    """A repository with a remote, working copies of it, and a sweep over them."""
+
     def setUp(self) -> None:
         super().setUp()
         self.used: set[str] = set()
@@ -67,6 +69,8 @@ class Finished(V29Base):
         self.assertEqual([row["path"] for row in found["removed"]], [])
         return next(row["reason"] for row in found["why"] if row["path"] == path)
 
+
+class Finished(Copies):
     def test_a_landed_copy_goes_and_undo_brings_back_its_branch_and_commit(self) -> None:
         path = self.copy("done")
         write(os.path.join(path, "node_modules", "x", "key.pem"))  # an installer's file is nobody's secret
@@ -342,7 +346,8 @@ class Finished(V29Base):
             os.unlink(os.path.join(parent, name, "half.txt"))
             raise KeyboardInterrupt
 
-        with mock.patch("disk_os.finished._posix_safe_rmdir_beneath", side_effect=dies), self.assertRaises(KeyboardInterrupt):
+        patch_target = "disk_os.finished.safe_rmdir_beneath" if os.sys.platform == "linux" else "disk_os.finished._posix_safe_rmdir_beneath"
+        with mock.patch(patch_target, side_effect=dies), self.assertRaises(KeyboardInterrupt):
             self.sweep()
         self.assertFalse(os.path.lexists(path), "never half a copy where the whole one was")
         [aside] = [name for name in os.listdir(self.root) if name.startswith("half.going-")]
@@ -363,7 +368,7 @@ class Finished(V29Base):
         for number in range(250):
             write(os.path.join(path, "node_modules", "x", f"{number}.js"))
         self.idle("big", 7)
-        with mock.patch("disk_os.fs_ops.DELETES_A_SECOND", 1), mock.patch("disk_os.fs_ops.time.sleep") as rest:
+        with mock.patch("disk_os.finished.sys.platform", "darwin"), mock.patch("disk_os.fs_ops.DELETES_A_SECOND", 1), mock.patch("disk_os.fs_ops.time.sleep") as rest:
             [gone] = self.sweep()["removed"]
         self.assertEqual((gone["path"], os.path.lexists(path)), (path, False))
         pauses = [call.args[0] for call in rest.call_args_list if call.args[0] > 1]  # git's own waits are shorter
@@ -418,7 +423,7 @@ class Finished(V29Base):
         finished.bring_back(gone["op_id"], self.store)
         self.assertTrue(os.path.isfile(os.path.join(path, "taken.txt")))
 
-    def test_the_guard_does_it_every_hour_with_plenty_of_room_and_says_when_it_cannot(self) -> None:
+    def test_the_guard_does_it_every_hour_and_every_six_with_plenty_of_room_and_says_when_it_cannot(self) -> None:
         path = self.copy("byitself")
         issues = os.path.join(self.tmp, "issues.jsonl")
         guard = lambda: run_guard(self.policy, self.store, floor_gib=1, apply=True, issues_path=issues, free_bytes=1 << 40)  # noqa: E731
@@ -427,7 +432,8 @@ class Finished(V29Base):
         self.assertNotIn("finished", guard(), "once an hour is enough")
         stamp = os.path.join(os.path.dirname(self.store.db_path), FINISHED_STAMP)
         os.utime(stamp, (time.time() - 3700,) * 2)
-        out = guard()
+        self.assertNotIn("finished", guard(), "there is room: every six hours")
+        out = run_guard(replace(self.policy, aim_gib=1025), self.store, floor_gib=1, apply=True, issues_path=issues, free_bytes=1 << 40)
         self.assertEqual([row["path"] for row in out["finished"]["removed"]], [path])
         self.assertEqual(out["action"], "none")
         with open(issues, encoding="utf-8") as fh:
@@ -455,7 +461,7 @@ class Alarm(V29Base):
         ok = Policy(policy_source="test", alarm={"below_gib": 25, "command": ["/bin/sh", "-c", "cat > /dev/null"]})
         told = [sound_alarm(ok, self.store, int(free * gib), "") for free in (22.5, 20, 19.9, 24, 19, 15, 14.9, 2, 1, 30, 20, 19.9)]
         once = "told-already"
-        self.assertEqual(told, ["sent", once, "sent", once, once, once, "sent", "sent", once, None, "sent", "sent"])
+        self.assertEqual(told, ["sent", once, "sent", once, once, once, "sent", "sent", "sent", None, "sent", "sent"])
 
     def test_the_note_of_an_older_version_counts_as_told_at_the_line(self) -> None:
         ok = Policy(policy_source="test", alarm={"below_gib": 25, "command": ["/bin/sh", "-c", "cat > /dev/null"]})

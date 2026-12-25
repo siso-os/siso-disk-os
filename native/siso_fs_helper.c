@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +26,16 @@ static long sys_renameat2(int oldfd, const char *oldp, int newfd, const char *ne
 
 static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask, struct statx *stx) {
     return syscall(SYS_statx, dirfd, path, flags, mask, stx);
+}
+
+static int parse_u64(const char *s, uint64_t *out) {
+    if (!s || !isdigit((unsigned char)s[0])) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return -1;
+    *out = (uint64_t)val;
+    return 0;
 }
 
 static int validate_single_name(const char *name) {
@@ -171,7 +182,7 @@ static int cmd_safe_rename(const char *src_parent, const char *src_name,
 static int rmdir_fd_contents(int dirfd, uint64_t root_dev) {
     /* A read-only folder keeps what is in it until its owner opens it. */
     struct stat own;
-    if (fstat(dirfd, &own) == 0 && (own.st_mode & 0300) != 0300) (void)!fchmod(dirfd, (own.st_mode & 07777) | 0700);
+    if (fstat(dirfd, &own) == 0 && (own.st_mode & 0700) != 0700) (void)!fchmod(dirfd, (own.st_mode & 07777) | 0700);
     int dupfd = dup(dirfd);
     if (dupfd < 0) return -1;
     DIR *dp = fdopendir(dupfd);
@@ -307,12 +318,20 @@ int main(int argc, char **argv) {
         return cmd_statx(argv[2]);
     }
     if (strcmp(argv[1], "safe-rename") == 0 && argc == 8) {
-        return cmd_safe_rename(argv[2], argv[3], argv[4], argv[5],
-                               strtoull(argv[6], NULL, 10), strtoull(argv[7], NULL, 10));
+        uint64_t exp_dev = 0, exp_ino = 0;
+        if (parse_u64(argv[6], &exp_dev) != 0 || parse_u64(argv[7], &exp_ino) != 0) {
+            fprintf(stderr, "invalid dev/ino arguments\n");
+            return 2;
+        }
+        return cmd_safe_rename(argv[2], argv[3], argv[4], argv[5], exp_dev, exp_ino);
     }
     if ((strcmp(argv[1], "safe-rmdir-tree") == 0 || strcmp(argv[1], "safe-rmdir-beneath") == 0) && argc == 6) {
-        return cmd_safe_rmdir_beneath(argv[2], argv[3],
-                                      strtoull(argv[4], NULL, 10), strtoull(argv[5], NULL, 10));
+        uint64_t exp_dev = 0, exp_ino = 0;
+        if (parse_u64(argv[4], &exp_dev) != 0 || parse_u64(argv[5], &exp_ino) != 0) {
+            fprintf(stderr, "invalid dev/ino arguments\n");
+            return 2;
+        }
+        return cmd_safe_rmdir_beneath(argv[2], argv[3], exp_dev, exp_ino);
     }
     fprintf(stderr, "invalid arguments\n");
     return 2;

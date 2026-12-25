@@ -52,6 +52,16 @@ class AdmissionTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_a_claim_made_while_waiting_for_the_lock_counts(self):
+        with pool(write=True):
+            pass
+        with pool(write=True) as first:
+            waiting = os.open(self.claims, os.O_RDONLY | os.O_DIRECTORY)  # this one waits, and saw an empty folder
+            claim = first.claim(1, 2 * G, 2 * G, 30 * G)
+        with patch("disk_os.claims.folder", return_value=waiting), pool(write=True) as second:
+            self.assertEqual((second.total.jobs, second.slot), (1, 1))
+        os.close(claim)
+
     def test_concurrent_peak_claims_survive_exec_and_exit_releases_them(self):
         command = [sys.executable, "-B", "-c", BOOT, *ARGS, sys.executable, "-B", "-c", JOB_CODE, "private ; $word"]
         workers = []

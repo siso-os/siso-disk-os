@@ -72,9 +72,8 @@ def audit_duplicate_repos(policy: Policy, *, apply: bool = False) -> dict[str, A
         return True
 
     for root in map(os.path.realpath, map(os.path.expanduser, policy.primary_repo_roots)):
-        links = [e.path for e in os.scandir(root) if e.is_symlink() and e.is_dir()] if os.path.isdir(root) else []
-        for path in sorted(links + _folders(root)):
-            if not clone(path) and path not in links and os.path.isfile(os.path.join(path, ".git")):
+        for path in _folders(root):
+            if not clone(path) and os.path.isfile(os.path.join(path, ".git")):
                 misplaced.append(path)
 
     kept = [os.path.realpath(os.path.expanduser(path)) for path in policy.sacred_paths]

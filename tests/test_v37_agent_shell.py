@@ -46,9 +46,10 @@ class AgentShellTests(unittest.TestCase):
 
     def test_what_counts_as_heavy(self):
         heavy = ("node --test a.mjs", "cd x && python3 -m unittest y", "npm test", "npm run build", "node_modules/.bin/tsgo -p .",
-                 "npx tsc", "tsc -p .", "yarn test", "bun test", "make test", "ops/ci/check apps/box", "cargo test")
+                 "npx tsc", "tsc -p .", "yarn test", "bun test", "make test", "ops/ci/check apps/box", "cargo test",
+                 "bin/land", "bin/land --prove", "ops/bin/land", "node bin/siso.ts check", "knip", "npx knip --production")
         light = ("git status", "npm run dev", "rg tsconfig", "cat go.mod", "ls node_modules", "ssh pitt npm test",
-                 "limactl shell ci-vm node --test")
+                 "limactl shell ci-vm node --test", "cat bin/landing.md", "ls knipping")
         for shell in SHELLS:
             self.assertEqual([c for c in heavy if not self.run_in(shell, f"false && {c}; :")[1]], [])  # Named, never run.
             self.assertTrue(self.run_in(shell, "false &&\\\ntsc -p .; :")[1])  # Nothing in front of it.

@@ -196,7 +196,7 @@ def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: i
                                 written = wrote
                             if looked > read:
                                 read = looked
-                            if flags & _SHARES_ALL_BLOCKS:
+                            if flags & _SHARES_ALL_BLOCKS and clone != 0:
                                 if clones.first(clone):
                                     total += size
                             elif n_links < 2 or links.first(number):
@@ -216,11 +216,42 @@ def walk(top: str, named: Iterable[str] = (), skip: Iterable[str] = (), depth: i
     return sizes, unread
 
 
+_BTRFS_IOC_FS_INFO = 0x8400941F
+
+
+def _btrfs_fsid(path: str) -> bytes | None:
+    """16-byte Btrfs filesystem UUID for `path` on Linux, or None when non-Btrfs or unreadable."""
+    if sys.platform != "linux":
+        return None
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(1024)
+        res = fcntl.ioctl(fd, _BTRFS_IOC_FS_INFO, buf, True)
+        raw = bytes(res) if isinstance(res, (bytes, bytearray)) and len(res) >= 32 else bytes(buf)
+        fsid = raw[16:32]
+        return fsid if len(fsid) == 16 and any(fsid) else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines: Iterable[int] = ()
                  ) -> tuple[dict[str, list[int]], list[str]]:
     """What `walk` gives, with calls that every system has. A second hard link adds nothing, but nothing here says that
-    two files share their blocks, so a reflink counts in full. It stays on the file system of `top`."""
+    two files share their blocks, so a reflink counts in full. It stays on the file system of `top` (including nested
+    Btrfs subvolumes sharing the same filesystem UUID)."""
     named, links, device = set(named), _Seen(), os.stat(top).st_dev
+    root_fsid = _btrfs_fsid(os.path.realpath(top))
+    allowed_devs: dict[int, bool] = {device: True}
     sizes: dict[str, list[int]] = {}
     unread: list[str] = []
     opening: list[str | None] = [None]
@@ -235,8 +266,14 @@ def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines:
             total = files = written = read = 0
             try:
                 opening[0] = cur  # what is mounted here may never answer
-                if os.lstat(cur).st_dev != device:
-                    continue
+                cur_dev = os.lstat(cur).st_dev
+                if cur_dev != device:
+                    allowed = allowed_devs.get(cur_dev)
+                    if allowed is None:
+                        allowed = root_fsid is not None and _btrfs_fsid(cur) == root_fsid
+                        allowed_devs[cur_dev] = allowed
+                    if not allowed:
+                        continue
                 with os.scandir(cur) as names:
                     opening[0] = None
                     for entry in names:
@@ -250,7 +287,7 @@ def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines:
                             continue
                         files += 1
                         written, read = max(written, seen.st_mtime), max(read, seen.st_atime)
-                        if seen.st_nlink < 2 or links.first(seen.st_ino):
+                        if seen.st_nlink < 2 or links.first((seen.st_dev << 64) | seen.st_ino):
                             total += seen.st_blocks * 512
             except (_Stuck, PermissionError):
                 unread.append(cur)
@@ -260,6 +297,48 @@ def walk_plainly(top: str, named: Iterable[str] = (), depth: int = DEPTH, lines:
                 opening[0] = None
             _add(sizes.setdefault(region, [0, 0, 0, 0]), [total, files, int(written), int(read)])
     return sizes, unread
+
+
+def needs_event_survey(
+    last_survey_free: int | None,
+    current_free: int,
+    last_survey_ts: float | None,
+    now_ts: float | None = None,
+    drop_bytes: int = 2 * 1024**3,
+    cooldown_s: float = 1200.0,
+) -> bool:
+    """True when free space dropped by at least `drop_bytes` since the last survey and `cooldown_s` elapsed."""
+    if last_survey_free is None:
+        return False
+    now = time.time() if now_ts is None else now_ts
+    if (last_survey_free - current_free) < drop_bytes:
+        return False
+    return (now - (last_survey_ts or 0.0)) >= cooldown_s
+
+
+def walk_fast(
+    top: str,
+    named: Iterable[str] = (),
+    depth: int = DEPTH,
+    lines: Iterable[int] = (),
+) -> tuple[dict[str, list[int]], list[str]]:
+    """Try the optional native fast walker when available and not disabled; otherwise fall back cleanly."""
+    if os.environ.get("SISO_DISK_NO_NATIVE") != "1":
+        try:
+            from disk_os import native_fast
+
+            fn = getattr(native_fast, "native_walk", None)
+            if callable(fn):
+                res = fn(top, named=named, depth=depth, lines=lines)
+                if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], dict) and isinstance(res[1], list):
+                    return res
+        except SpaceFell:
+            raise
+        except Exception:
+            pass
+    if sys.platform == "darwin":
+        return walk(top, named=named, depth=depth, lines=lines)
+    return walk_plainly(top, named=named, depth=depth, lines=lines)
 
 
 def _add(row: list[int], more: list[int]) -> None:

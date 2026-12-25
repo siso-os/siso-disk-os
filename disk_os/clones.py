@@ -7,12 +7,17 @@ reported 54 GiB where about 8 GiB was real, and every agent chased reclaim that 
 This module keys every regular file by the physical address of its first extent (macOS `F_LOG2PHYS_EXT`, Linux
 `FS_IOC_FIEMAP`) and counts each physical file once. Read-only: files are opened O_RDONLY and never written.
 
-Limits, stated so nobody over-trusts it: the key is the first extent only, so a clone that was later partly
-rewritten still counts as shared; bytes shared with files outside the scanned roots count as unique to the region
-that holds them (an upper bound); files the kernel cannot map (inline, delalloc, errors) count as unique.
+Limits, stated so nobody over-trusts it: on Linux (and macOS fallback) only files sharing `(st_dev, st_size)`
+(or `st_nlink > 1`) are probed with `physical_key()`, so a partial reflink whose size later diverged counts as
+unique; the key is the first extent only, so a clone that was later partly rewritten still counts as shared; bytes
+shared with files outside the scanned roots count as unique to the region that holds them (an upper bound); files
+the kernel cannot map (inline, delalloc, errors) count as unique. On macOS, `getattrlistbulk` reads APFS clone IDs
+without opening any file (falling back to `F_LOG2PHYS_EXT` only if a directory does not support it).
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import fcntl
 import os
 import platform
@@ -20,6 +25,16 @@ import stat as stat_mod
 import struct
 import time
 from typing import Any
+
+from disk_os.sight import (
+    _FILE as _SIGHT_FILE,
+    _FOLDER as _SIGHT_FOLDER,
+    _HEAD as _SIGHT_HEAD,
+    _OPTIONS as _SIGHT_OPTIONS,
+    _SHARES_ALL_BLOCKS as _SIGHT_SHARES_ALL_BLOCKS,
+    _TAIL as _SIGHT_TAIL,
+    _WANTED as _SIGHT_WANTED,
+)
 
 _SYSTEM = platform.system()
 
@@ -104,12 +119,38 @@ def unique_usage(
     unmapped: list[int] = []
     files: list[int] = []
     # key -> [bytes, region_idx]; region_idx -1 once a second region references it.
-    keys: dict[tuple[int, int], list[int]] = {}
-    multi: dict[tuple[int, int], set[int]] = {}
+    # Key shape: (st_dev, kind, id) where kind=1 is Darwin ATTR_CMNEXT_CLONEID and kind=0 is physical_key offset.
+    keys: dict[tuple[int, int, int], list[int]] = {}
+    multi: dict[tuple[int, int, int], set[int]] = {}
     hardlinks: set[tuple[int, int]] = set()
+    # Non-bulk path skips physical_key() (open/ioctl/close) for unique (st_dev, st_size) single-link files.
+    pending_unique: dict[tuple[int, int], tuple[int, int, str, int]] = {}
+    multi_size: set[tuple[int, int]] = set()
     truncated = False
     mapped_files = 0
     unmappable_files = 0
+    used_bulk = False
+
+    def _record_key(key: tuple[int, int, int], size: int, ridx: int) -> None:
+        slot = keys.get(key)
+        if slot is None:
+            keys[key] = [size, ridx]
+        elif slot[1] != ridx:
+            if slot[1] >= 0:
+                multi[key] = {slot[1], ridx}
+                slot[1] = -1
+            else:
+                multi[key].add(ridx)
+
+    def _map_path(st_dev: int, path: str, size: int, ridx: int) -> None:
+        nonlocal mapped_files, unmappable_files
+        pk = physical_key(path)
+        if pk is None:
+            unmappable_files += 1
+            unmapped[ridx] += size
+            return
+        mapped_files += 1
+        _record_key((st_dev, 0, pk), size, ridx)
 
     def _region_for(root: str, path: str) -> int:
         if depth <= 0:
@@ -128,66 +169,161 @@ def unique_usage(
             files.append(0)
         return idx
 
+    def _scan_dir_plain(root: str, cur: str, cur_depth: int, root_dev: int, stack: list[tuple[str, int]]) -> None:
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            return
+        with it:
+            for entry in it:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat_mod.S_ISDIR(st.st_mode):
+                    if st.st_dev == root_dev:
+                        stack.append((entry.path, cur_depth + 1))
+                    continue
+                if not stat_mod.S_ISREG(st.st_mode):
+                    continue
+                size = _alloc(st)
+                if size <= 0:
+                    continue
+                if st.st_nlink > 1:
+                    hk = (st.st_dev, st.st_ino)
+                    if hk in hardlinks:
+                        continue
+                    hardlinks.add(hk)
+                ridx = _region_for(root, entry.path)
+                logical[ridx] += size
+                files[ridx] += 1
+                if size < min_bytes:
+                    unmapped[ridx] += size
+                    continue
+                sk = (st.st_dev, st.st_size)
+                if st.st_nlink > 1 or sk in multi_size:
+                    prev = pending_unique.pop(sk, None)
+                    if prev is not None:
+                        _map_path(*prev)
+                    multi_size.add(sk)
+                    _map_path(st.st_dev, entry.path, size, ridx)
+                elif sk in pending_unique:
+                    prev = pending_unique.pop(sk)
+                    multi_size.add(sk)
+                    _map_path(*prev)
+                    _map_path(st.st_dev, entry.path, size, ridx)
+                else:
+                    pending_unique[sk] = (st.st_dev, entry.path, size, ridx)
+
+    lib: Any = None
+    buf: Any = None
+    view: Any = None
+    wanted: Any = None
+    options: Any = None
+    room: Any = None
+    if _SYSTEM == "Darwin":
+        try:
+            lib = ctypes.CDLL(None, use_errno=True)
+            with contextlib.suppress(AttributeError):
+                lib.setiopolicy_np(3, 0, 1)  # never fetch dataless cloud files
+                lib.setiopolicy_np(2, 0, 1)  # leave access times unchanged
+            buf = ctypes.create_string_buffer(1 << 18)
+            view = memoryview(buf).cast("B")
+            wanted = ctypes.byref(_SIGHT_WANTED)
+            options = ctypes.c_uint64(_SIGHT_OPTIONS)
+            room = ctypes.c_size_t(len(buf))
+        except OSError:
+            lib = None
+
+    head = _SIGHT_HEAD.unpack_from
+    tail = _SIGHT_TAIL.unpack_from
+
     for root in roots:
         root = os.path.realpath(os.path.expanduser(root))
         try:
             root_dev = os.lstat(root).st_dev
         except OSError:
             continue
-        stack = [root]
+        stack: list[tuple[str, int]] = [(root, 0)]
         while stack:
             if time.monotonic() > deadline:
                 truncated = True
                 break
-            cur = stack.pop()
+            cur, cur_depth = stack.pop()
+            if lib is None:
+                _scan_dir_plain(root, cur, cur_depth, root_dev, stack)
+                continue
             try:
-                it = os.scandir(cur)
+                fd = os.open(cur, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             except OSError:
                 continue
-            with it:
-                for entry in it:
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat_mod.S_ISDIR(st.st_mode):
-                        if st.st_dev == root_dev:
-                            stack.append(entry.path)
-                        continue
-                    if not stat_mod.S_ISREG(st.st_mode):
-                        continue
-                    size = _alloc(st)
-                    if size <= 0:
-                        continue
-                    if st.st_nlink > 1:
-                        hk = (st.st_dev, st.st_ino)
-                        if hk in hardlinks:
-                            continue
-                        hardlinks.add(hk)
-                    ridx = _region_for(root, entry.path)
-                    logical[ridx] += size
-                    files[ridx] += 1
-                    if size < min_bytes:
-                        unmapped[ridx] += size
-                        continue
-                    pk = physical_key(entry.path)
-                    if pk is None:
-                        unmappable_files += 1
-                        unmapped[ridx] += size
-                        continue
-                    mapped_files += 1
-                    key = (st.st_dev, pk)
-                    slot = keys.get(key)
-                    if slot is None:
-                        keys[key] = [size, ridx]
-                    elif slot[1] != ridx:
-                        if slot[1] >= 0:
-                            multi[key] = {slot[1], ridx}
-                            slot[1] = -1
-                        else:
-                            multi[key].add(ridx)
+            fallback = False
+            try:
+                if os.fstat(fd).st_dev != root_dev:
+                    continue
+                dir_ridx = _region_for(root, cur) if (depth <= 0 or cur_depth >= depth) else -1
+                seen_any = False
+                while True:
+                    if time.monotonic() > deadline:
+                        truncated = True
+                        break
+                    count = lib.getattrlistbulk(fd, wanted, buf, room, options)
+                    if count < 0:
+                        if not seen_any:
+                            fallback = True
+                        break
+                    if count == 0:
+                        break
+                    seen_any = True
+                    used_bulk = True
+                    at = 0
+                    for _ in range(count):
+                        length, _c, _v, _d, _f, _k, name_at, name_len, kind, _w1, _w2, _r1, _r2, number = head(view, at)
+                        if kind == _SIGHT_FILE:
+                            n_links, size, clone, flags = tail(view, at + 76)
+                            if size > 0:
+                                if n_links > 1:
+                                    hk = (root_dev, number)
+                                    if hk in hardlinks:
+                                        at += length
+                                        continue
+                                    hardlinks.add(hk)
+                                if dir_ridx >= 0:
+                                    ridx = dir_ridx
+                                else:
+                                    start = at + 24 + name_at
+                                    name = os.fsdecode(bytes(view[start:start + name_len - 1]))
+                                    ridx = _region_for(root, os.path.join(cur, name))
+                                logical[ridx] += size
+                                files[ridx] += 1
+                                if size < min_bytes:
+                                    unmapped[ridx] += size
+                                elif (flags & _SIGHT_SHARES_ALL_BLOCKS) and clone != 0:
+                                    mapped_files += 1
+                                    _record_key((root_dev, 1, clone), size, ridx)
+                                elif flags & _SIGHT_SHARES_ALL_BLOCKS:
+                                    # Unpopulated clone ID (0): never collapse unrelated files.
+                                    unmappable_files += 1
+                                    unmapped[ridx] += size
+                                else:
+                                    unmapped[ridx] += size
+                        elif kind == _SIGHT_FOLDER:
+                            start = at + 24 + name_at
+                            name = os.fsdecode(bytes(view[start:start + name_len - 1]))
+                            stack.append((os.path.join(cur, name), cur_depth + 1))
+                        at += length
+                    if truncated:
+                        break
+            finally:
+                os.close(fd)
+            if fallback:
+                _scan_dir_plain(root, cur, cur_depth, root_dev, stack)
         if truncated:
             break
+
+    # Unique-size single-link files left in pending_unique never needed open()/ioctl().
+    for _st_dev, _path, size, ridx in pending_unique.values():
+        unmapped[ridx] += size
 
     physical = list(unmapped)
     cross = [0] * len(region_names)
@@ -214,8 +350,13 @@ def unique_usage(
     regions.sort(key=lambda r: r["physical_bytes"], reverse=True)
     total_logical = sum(logical)
     total_physical = sum(physical) + cross_total
+    mapper = (
+        ("getattrlistbulk" if (used_bulk or lib is not None) else "F_LOG2PHYS_EXT")
+        if _SYSTEM == "Darwin"
+        else ("FIEMAP" if _SYSTEM == "Linux" else "none")
+    )
     return {
-        "mapper": "F_LOG2PHYS_EXT" if _SYSTEM == "Darwin" else ("FIEMAP" if _SYSTEM == "Linux" else "none"),
+        "mapper": mapper,
         "roots": [os.path.realpath(os.path.expanduser(r)) for r in roots],
         "depth": depth,
         "min_bytes": min_bytes,

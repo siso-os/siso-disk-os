@@ -15,9 +15,11 @@ import heapq
 import itertools
 import os
 import re
+import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Iterable, Iterator
 
@@ -30,18 +32,50 @@ from disk_os.scratch import _git_env, git_run
 LARGE = 100 * 1024
 DAYS = 14
 WORTH = 256 * 1024**2  # less than this is not worth rewriting a store for
+SUBPROCESS_TIMEOUT_S = 300.0
 
 
-def _lines(repo: str, *args: str, feed: Iterable[bytes] = ()) -> Iterator[bytes]:
+def _lines(repo: str, *args: str, feed: Iterable[bytes] = (), timeout_s: float = SUBPROCESS_TIMEOUT_S) -> Iterator[bytes]:
     """What git prints, a line at a time: a store can hold a million objects. Read it to the end, or a failure stays unseen."""
     with tempfile.TemporaryFile() as sent, tempfile.TemporaryFile() as err:
         sent.writelines(line + b"\n" for line in feed)
         sent.seek(0)
-        with subprocess.Popen(["git", "-C", repo, "--no-replace-objects", *args], stdin=sent, stdout=subprocess.PIPE,
-                              stderr=err, env=_git_env()) as proc:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                yield line.rstrip(b"\n")
+        with subprocess.Popen(
+            ["git", "-C", repo, "--no-replace-objects", *args],
+            stdin=sent,
+            stdout=subprocess.PIPE,
+            stderr=err,
+            env=_git_env(),
+            start_new_session=True,
+        ) as proc:
+            timed_out = threading.Event()
+
+            def _kill() -> None:
+                if proc.poll() is None:
+                    timed_out.set()
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+
+            timer = threading.Timer(timeout_s, _kill)
+            timer.daemon = True
+            timer.start()
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if timed_out.is_set():
+                        break
+                    yield line.rstrip(b"\n")
+            finally:
+                timer.cancel()
+                if timed_out.is_set():
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+        if timed_out.is_set():
+            raise TimeoutError(f"git {' '.join(args)[:80]} timed out after {timeout_s:.1f}s")
         if proc.returncode:
             err.seek(0)
             raise OSError(f"git {' '.join(args)[:80]}: {err.read()[-200:].decode('utf-8', 'replace').strip()}")
