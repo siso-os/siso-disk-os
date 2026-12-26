@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ NATIVE_SRC: str = os.path.join(
     "siso_disk_native.c",
 )
 
+_REAL_SUBPROCESS_RUN = subprocess.run
 _COMPILE_TIMEOUT_S = 30.0
 _VERSION_TIMEOUT_S = 5.0
 _BUILD_LOCK = threading.Lock()
@@ -78,6 +80,17 @@ def is_native_disabled() -> bool:
         if os.environ.get(var, "").strip() == "1":
             return True
     return False
+
+
+def resolve_native_fn(name: str, *, build: bool = False):
+    """Bind the build policy at dispatch, including every nested binary lookup."""
+    if is_native_disabled() or subprocess.run is not _REAL_SUBPROCESS_RUN:
+        return None
+    if name not in {"native_capacity", "native_live_procs", "native_walk",
+                    "native_fingerprint", "native_git_scan", "native_region_sizes"}:
+        return None
+    fn = globals().get(name)
+    return partial(fn, build=build) if callable(fn) else None
 
 
 def warm_native_bin(source_path: str | None = None) -> str | None:
@@ -351,6 +364,8 @@ def native_fingerprint(
     threads: int = 4,
     budget_ms: int = 1500,
     timeout_s: float = 4.0,
+    *,
+    build: bool = True,
 ) -> dict[str, Any] | None:
     """Native growth-attribution counters (open_unlinked, swapfiles, sqlite, git_tmp_pack, worktrees, clones, logs)."""
     cmd = [
@@ -374,7 +389,7 @@ def native_fingerprint(
     for s in sacred:
         if s:
             cmd.extend(["--sacred", os.path.expanduser(s)])
-    data = _run_json(cmd, timeout_s=timeout_s)
+    data = _run_json(cmd, timeout_s=timeout_s, build=build)
     return data if isinstance(data, dict) else None
 
 
@@ -388,9 +403,11 @@ def native_git_scan(
     include_loose_count: bool = False,
     include_activity: bool = False,
     timeout_s: float = 5.0,
+    *,
+    build: bool = True,
 ) -> dict[str, Any] | None:
     """Parallel zero-subprocess git repository & worktree scanner with remote OID & INV-26 activity support."""
-    if not ensure_native_bin():
+    if not ensure_native_bin(build=build):
         return None
     root_list = [os.path.expanduser(r) for r in roots if r]
     if not root_list:
@@ -414,7 +431,7 @@ def native_git_scan(
     if include_activity:
         cmd.append("--include-activity")
     cmd.extend(root_list)
-    data = _run_json(cmd, timeout_s=timeout_s)
+    data = _run_json(cmd, timeout_s=timeout_s, build=build)
     return data if isinstance(data, dict) else None
 
 
@@ -424,9 +441,11 @@ def native_region_sizes(
     total_budget_ms: int = 8000,
     threads: int = 4,
     timeout_s: float = 12.0,
+    *,
+    build: bool = True,
 ) -> dict[str, Any] | None:
     """Parallel bounded allocated-byte sizer across multiple regions."""
-    if not ensure_native_bin():
+    if not ensure_native_bin(build=build):
         return None
     region_list = [os.path.expanduser(r) for r in regions if r]
     if not region_list:
@@ -441,7 +460,7 @@ def native_region_sizes(
         str(max(1, int(threads))),
         *region_list,
     ]
-    data = _run_json(cmd, timeout_s=timeout_s)
+    data = _run_json(cmd, timeout_s=timeout_s, build=build)
     return data if isinstance(data, dict) else None
 
 

@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from disk_os.native_fast import resolve_native_fn
 from disk_os.btrfs import detect_engine
 from disk_os.fs_ops import run_lock
 from disk_os.holders import surveys
@@ -28,23 +29,6 @@ from disk_os.traits import FsHealth
 _REAL_ISDIR = os.path.isdir
 _REAL_GLOB = glob.glob
 _REAL_CHECK_OUTPUT = subprocess.check_output
-_REAL_SUBPROCESS_RUN = subprocess.run
-
-
-def _native_fn(name: str):
-    if (
-        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
-        or subprocess.run is not _REAL_SUBPROCESS_RUN
-    ):
-        return None
-    try:
-        from disk_os import native_fast
-    except Exception:
-        return None
-    fn = getattr(native_fast, name, None)
-    return fn if callable(fn) else None
 
 SENSITIVE_IGNORED_SUFFIXES = (
     ".env",  # also prod.env
@@ -269,7 +253,7 @@ def discover_live_proc_paths_checked() -> tuple[set[str], list[str]]:
         or subprocess.check_output is not _REAL_CHECK_OUTPUT
     )
     if not probe_patched:
-        native_live = _native_fn("native_live_procs")
+        native_live = resolve_native_fn("native_live_procs")
         if native_live is not None:
             try:
                 data = native_live(
@@ -738,7 +722,7 @@ def discover_worktrees(roots: tuple[str, ...]) -> list[str]:
             native_roots.append(root)
 
     if native_roots:
-        native_git_scan = _native_fn("native_git_scan")
+        native_git_scan = resolve_native_fn("native_git_scan")
         used_native = False
         if native_git_scan is not None:
             try:
@@ -893,7 +877,7 @@ def run_scan(
     native_sizes: dict[str, tuple[int, int, bool]] = {}
     native_real_sizes: dict[str, tuple[int, int, bool]] = {}
     if uncovered and _bounded_tree_size is _REAL_BOUNDED_TREE_SIZE:
-        native_reg = _native_fn("native_region_sizes")
+        native_reg = resolve_native_fn("native_region_sizes")
         if native_reg is not None:
             per_region_ms = max(1, int(budget_per_region_s * 1000))
             native_total_ms = 10000 if fast else max(10000, min(60000, len(uncovered) * per_region_ms))

@@ -27,6 +27,7 @@ import subprocess
 import time
 from typing import Any, Callable
 
+from disk_os.native_fast import resolve_native_fn
 from disk_os.btrfs import detect_engine
 from disk_os.house import HOUSE
 from disk_os.leases import LeaseStore
@@ -37,22 +38,6 @@ _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_CHECK_OUTPUT = subprocess.check_output
 _REAL_ISDIR = os.path.isdir
 _REAL_PLATFORM_SYSTEM = platform.system
-
-
-def _native_fn(name: str):
-    if (
-        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
-        or subprocess.run is not _REAL_SUBPROCESS_RUN
-    ):
-        return None
-    try:
-        from disk_os import native_fast
-    except Exception:
-        return None
-    fn = getattr(native_fast, name, None)
-    return fn if callable(fn) else None
 
 GIT_GARBAGE_PREFIXES = ("tmp_pack_", "tmp_idx_", "tmp_rev_", "tmp_mtimes_", "tmp_obj_")
 # `git repack` writes into `objects/pack/.tmp-<pid>-pack-<hash>.{pack,idx,rev,...}` and renames at the end. It only
@@ -130,7 +115,7 @@ def discover_git_dirs(roots: tuple[str, ...], max_depth: int = 5) -> list[str]:
         scan_roots.append(real_root)
 
     if scan_roots:
-        native_git_scan = _native_fn("native_git_scan")
+        native_git_scan = resolve_native_fn("native_git_scan")
         used_native = False
         if native_git_scan is not None:
             try:
@@ -198,7 +183,7 @@ def discover_git_dirs(roots: tuple[str, ...], max_depth: int = 5) -> list[str]:
 def _snapshot_open_paths_darwin(timeout_s: float = 30.0) -> set[str] | None:
     """Single open-file snapshot on macOS/BSD. Returns None on any error/timeout/empty output (fail closed)."""
     if subprocess.run is _REAL_SUBPROCESS_RUN and os.path.isdir is _REAL_ISDIR:
-        native_live = _native_fn("native_live_procs")
+        native_live = resolve_native_fn("native_live_procs")
         if native_live is not None:
             try:
                 data = native_live(
@@ -366,7 +351,7 @@ def _running_browser_starts() -> list[float] | None:
     if platform.system() != "Darwin":
         return []
     if subprocess.check_output is _REAL_CHECK_OUTPUT and platform.system is _REAL_PLATFORM_SYSTEM:
-        native_live = _native_fn("native_live_procs")
+        native_live = resolve_native_fn("native_live_procs")
         if native_live is not None:
             try:
                 data = native_live(include_fds=True, include_browsers=True)
