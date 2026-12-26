@@ -82,3 +82,8 @@ Every invariant below exists because a live filesystem check or adversarial revi
   is in use becomes an issue, and on a Mac it moves to the slow processors when the policy's `processors.lower` names it. That changes no
   result and ends with the job (`taskpolicy -B -p PID` undoes it). A service or an agent is never moved, and nothing is ever stopped. An
   update leaves a loaded timer alone unless its own settings changed. See `tests/test_v52_usage.py`.
+- **INV-43 (A release never costs a client data)** `siso-release-receive` believes a signature by a key that is not revoked, never a host. A sequence
+  number is used up before anything is unpacked and never comes free, whatever fails. A migration runs on a copy. An older copy of the
+  database replaces the live one only while the live one is held and still equals what was recorded at the flip, and `OUTBOUND_PAUSED.json` is
+  on disk before it does. After the flip, old code never returns to a schema it cannot read. Everything else halts for a person. Power
+  is cut at every write in `tests/test_release_receiver.py`. See `docs/RELEASE-RECEIVER.md`.

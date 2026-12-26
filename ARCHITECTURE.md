@@ -27,6 +27,7 @@ agents/harness/disk-os/
 │   ├── leases.py                 # SQLite WAL multi-owner leases, intents & tenant receipts
 │   ├── mutator.py                # Atomic 24h quarantine, undo, purge & L1.5 hibernation
 │   ├── archive.py                # GitHub refs/archive/* & Restic Vault 2.0 verifiers
+│   ├── release_receiver/         # Signed, database-aware installs for client machines (bin/siso-release-receive, docs/RELEASE-RECEIVER.md)
 │   └── cli.py                    # CLI & strict JSON envelope (siso-disk.cli.v1)
 ├── INVARIANTS.md                 # Non-negotiable safety laws (INV-01..INV-09)
 ├── ITERATION-PLAYBOOK.md         # Multi-model adversarial review & test loop
