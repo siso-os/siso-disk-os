@@ -1,0 +1,36 @@
+#!/bin/bash -p
+# Skip BASH_ENV in the wrapper itself. Strip every alias of this directory, including symlinks.
+rest=$PATH:
+clean=
+real=
+while [[ -n $rest ]]; do
+  dir=${rest%%:*}
+  rest=${rest#*:}
+  [[ -n $dir && ! $dir/docker -ef $0 ]] || continue
+  clean=$clean$dir:
+  if [[ -z $real && -f $dir/docker && -x $dir/docker ]]; then real=$dir/docker; fi
+done
+if [[ -z $real ]]; then echo "siso-disk: docker not found on PATH" >&2; exit 127; fi
+export PATH=${clean%:}
+
+check_docker() {
+  local group=
+  while (( $# )); do
+    case $1 in
+      --config|--context|-c|-H|--host|-l|--log-level|--tlscacert|--tlscert|--tlskey|\
+      --builder|-f|--file|-p|--project-name|--project-directory|--env-file|--profile|--progress|--ansi|--parallel) shift ;;
+      -*) ;;
+      compose|buildx) group=$1 ;;
+      *)
+        case "$group/$1" in
+          /build|/pull|/load|compose/build|compose/pull|buildx/build)
+            python3 -IB "${0%/*}/../../disk_os/intercept.py" "${SISO_DISK_DOCKER_ROOT:-$HOME}" docker
+            return $? ;;
+        esac
+        return 0 ;;
+    esac
+    shift
+  done
+}
+check_docker "$@" || exit $?
+exec "$real" "$@"
