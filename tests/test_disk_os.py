@@ -1,6 +1,8 @@
 """Unit and fixture tests for SISO Disk OS Phase 1 read-only core."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 import sqlite3
@@ -150,7 +152,12 @@ class DiskOsTests(unittest.TestCase):
             s2 = run_scan(pol, db_path=idx_db, scan_worktrees=False)
             self.assertEqual(s2["snapshot_id"], 2)
 
-            for subcmd in (["doctor"], ["top"], ["blame", "--since", "1h"], ["dirty"], ["plan"]):
+            # Doctor measures the runner's actual free space, even with a fixture index.
+            with redirect_stdout(StringIO()) as out:
+                rc = main(["--policy", pol_path, "--db", idx_db, "--json", "doctor"])
+            findings = json.loads(out.getvalue())["data"]["findings"]
+            self.assertEqual(rc, int(any(f["severity"] == "CRIT" for f in findings)))
+            for subcmd in (["top"], ["blame", "--since", "1h"], ["dirty"], ["plan"]):
                 rc = main(["--policy", pol_path, "--db", idx_db, "--json", *subcmd])
                 self.assertEqual(rc, 0)
 

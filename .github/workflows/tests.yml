@@ -21,6 +21,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - run: bash tests/private-check.sh
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+      - run: bash tests/real-os-smoke.sh
       - name: Install gitleaks, which the archive needs before it pushes anything
         run: |
           case "$(uname -s)" in

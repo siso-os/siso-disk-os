@@ -1,0 +1,12 @@
+#!/bin/sh
+# Safe to source in a login shell. macOS may only have Homebrew's gtimeout.
+(
+    command -v siso-disk >/dev/null || exit 0
+    for timer in timeout gtimeout; do
+        if command -v "$timer" >/dev/null; then
+            exec "$timer" -k 1 1 siso-disk hud
+        fi
+    done
+    # POSIX alarm survives exec on hosts without GNU coreutils.
+    exec perl -e 'alarm 1; exec "siso-disk", "hud"'
+) 2>/dev/null || :
