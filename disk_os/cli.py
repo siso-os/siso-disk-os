@@ -800,6 +800,22 @@ def _burn_text(burn: dict[str, Any]) -> str:
 
 
 def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: int) -> None:
+    if cmd == "mcp":
+        for tool in data["tools"]:
+            print(f"{tool['name']}  {tool['description']}")
+        return
+    if cmd == "probe":
+        for report in data.get("hosts", [data]):
+            host = report.get("host", "local")
+            if "error" in report:
+                print(f"{host}  {report['error']}")
+                continue
+            print(f"{host}  {report['os']} {report['arch']}  {report['cpu_count']} CPUs  "
+                  f"{_size(report['mem']['available'])} RAM available  [{report['elapsed_ms']}ms]")
+            for mount in report["mounts"]:
+                print(f"  {mount['path']} ({mount['fstype']})  {format_bytes(mount['free'])} free "
+                      f"of {format_bytes(mount['size'])}")
+        return
     if cmd == "move-guard":
         for line in data["refused"]:
             print(f"  refused: {line}")
@@ -1355,6 +1371,13 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--fix", action="store_true", help="Preview bounded repairs and storage layout advice")
     doctor.add_argument("--apply", action="store_true", help="Perform the repairs selected by --fix")
     sub.add_parser("hud", help="Show the last local heartbeat without probing the host")
+    mcp = sub.add_parser("mcp", parents=[common], help="Serve read-only MCP tools on stdio")
+    mcp.add_argument("--list-tools", action="store_true", help="Show tool schemas and exit")
+    probe = sub.add_parser("probe", parents=[common], help="Inspect local or remote hosts without installation")
+    probe.add_argument("--local", dest="probe_local", action="store_true")
+    probe.add_argument("hosts", nargs="*", metavar="HOST")
+    probe.add_argument("--timeout", type=float, help="Seconds per host (local 3, SSH 10)")
+    probe.add_argument("--share", action="store_true", help="Mask private identifiers")
 
     spaces = sub.add_parser("space", parents=[common], help="Run a command in a disposable workspace")
     actions = spaces.add_subparsers(dest="space_action", required=True)
@@ -1814,6 +1837,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "mcp":
+        from disk_os.mcp_server import TOOLS, serve
+        if not args.list_tools:
+            return serve(policy_path=args.policy, db=args.db, state_db=args.state_db)
+        data = {"tools": TOOLS}
+        if args.json:
+            print(dump_json_envelope(True, int((time.monotonic() - t0) * 1000), data))
+        else:
+            _print_human("mcp", data, [], 0)
+        return 0
     if args.command == "hud":
         from disk_os.hud import render
         line = render()
@@ -1842,7 +1875,22 @@ def main(argv: list[str] | None = None) -> int:
             target = args.dst if args.command == "clone-deps" else (
                 args.path if args.command in ("hibernate", "compact-sqlite") else "/")
             before = os.statvfs(target)
-        if args.command == "doctor":
+        if args.command == "probe":
+            from disk_os import probe, redact
+            if args.probe_local and args.hosts:
+                raise ValueError("--local and SSH destinations are mutually exclusive")
+            if (args.share or args.hosts) and redact.local_only(policy):
+                raise ValueError("local-only profile refuses remote probes and sharing")
+            if args.hosts:
+                reports = probe.probe_hosts(args.hosts, timeout_s=10 if args.timeout is None else args.timeout)
+                data = {"hosts": reports}
+                code = int(any("error" in report for report in reports))
+            else:
+                data = probe.probe_local(3 if args.timeout is None else args.timeout)
+                code = int("error" in data)
+            if args.share:
+                data = redact.redact_payload(data, policy=policy)
+        elif args.command == "doctor":
             if args.apply and not args.fix:
                 raise ValueError("doctor --apply requires --fix")
             data, hints = _cmd_doctor(policy, db_path)
