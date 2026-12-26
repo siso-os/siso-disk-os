@@ -120,6 +120,7 @@ class ReadingTests(Local):
             write(100, 50, 1000)
             clock = iter((10.0, 11.0))
             with patch.object(pressure.platform, "system", return_value="Linux"), \
+                    patch.object(pressure.os, "sched_getaffinity", return_value=set(range(4)), create=True), \
                     patch.object(pressure, "_cpu_ticks", side_effect=lambda: ticks(proc)), \
                     patch.object(pressure, "_cgroup_cpu", side_effect=lambda: groups(proc, sys_)), \
                     patch.object(pressure.time, "monotonic", side_effect=lambda: next(clock)), \
