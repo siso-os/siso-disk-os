@@ -85,7 +85,9 @@ def too_big(conn: sqlite3.Connection, policy: Policy, store: LeaseStore | None =
     for path, size in sorted(sizes.items(), key=lambda row: row[1], reverse=True):
         limit = limits.get(path)
         if size > (NEEDS_AN_OWNER if limit is None else limit * 1024**3) and path.startswith("/"):
-            found.append({"path": path, "bytes": size, "owner": owner_of(path, policy, store), "limit_gib": limit})
+            owner = owner_of(path, policy, store)
+            reason = "over_limit" if limit is not None else ("no_limit" if owner else "unowned")
+            found.append({"path": path, "bytes": size, "owner": owner, "limit_gib": limit, "reason_code": reason})
     return sorted(found, key=lambda row: row["limit_gib"] is None)
 
 

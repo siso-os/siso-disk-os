@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# Run from the package root. PRIVATE_TERMS adds private words, one per line,
+# Optional argument: checkout to inspect. PRIVATE_TERMS adds private words, one per line,
 # without publishing them in the rules or in the build log.
 set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# Preserve the legacy custom-terms invocation from the target checkout root.
+if [[ $# == 0 && -n ${PRIVATE_TERMS:-} && -e .git ]]; then
+    REPO_ROOT=$PWD
+fi
+cd -- "${1:-$REPO_ROOT}"
 python3 - <<'PY'
 import os
 import re

@@ -275,9 +275,15 @@ def _analyze_issues(
             spotlight_hits += weight
         if "cache" in blob or "native_prune" in blob or "native-prune" in blob or "native_prunes" in blob:
             saw_cache_pattern = True
-        if "unowned" in blob:
-            raw_text = " ".join(str(issue.get(k) or "") for k in ("path", "title", "detail"))
-            found = {m.group(0) for m in _PATH_TOKEN_RE.finditer(raw_text)}
+        if issue.get("reason_code") == "unowned" or "unowned" in blob or "has no owner" in blob:
+            # Folder issues preserve the full path (including spaces) in their fingerprint.
+            fingerprint = str(issue.get("fingerprint") or "")
+            path = issue.get("path") or (fingerprint[7:] if fingerprint.startswith("folder:") else "")
+            if isinstance(path, str) and path.startswith(("/", "~/")):
+                found = {path}
+            else:
+                raw_text = " ".join(str(issue.get(k) or "") for k in ("title", "detail"))
+                found = {m.group(0) for m in _PATH_TOKEN_RE.finditer(raw_text)}
             for p in sorted(found):
                 real = os.path.realpath(os.path.expanduser(p))
                 if _is_covered(real, owned):

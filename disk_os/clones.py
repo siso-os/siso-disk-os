@@ -4,15 +4,10 @@
 27 of 31 lanes of a repo shared one physical copy of node_modules (cloned from a deps store with `cp -c`), so du
 reported 54 GiB where about 8 GiB was real, and every agent chased reclaim that freeing would never return.
 
-This module keys every regular file by the physical address of its first extent (macOS `F_LOG2PHYS_EXT`, Linux
-`FS_IOC_FIEMAP`) and counts each physical file once. Read-only: files are opened O_RDONLY and never written.
-
-Limits, stated so nobody over-trusts it: on Linux (and macOS fallback) only files sharing `(st_dev, st_size)`
-(or `st_nlink > 1`) are probed with `physical_key()`, so a partial reflink whose size later diverged counts as
-unique; the key is the first extent only, so a clone that was later partly rewritten still counts as shared; bytes
-shared with files outside the scanned roots count as unique to the region that holds them (an upper bound); files
-the kernel cannot map (inline, delalloc, errors) count as unique. On macOS, `getattrlistbulk` reads APFS clone IDs
-without opening any file (falling back to `F_LOG2PHYS_EXT` only if a directory does not support it).
+Linux compares complete FIEMAP layouts for whole-file identity. For equal-sized files and hardlinks the
+survey counts matching shared (physical address, length) ranges once. Differently split ranges, unmatched
+sizes, unreported sharing and incomplete maps count as unique (an upper bound). On macOS, getattrlistbulk
+reads APFS clone IDs, falling back to the first F_LOG2PHYS_EXT offset where bulk reads are unsupported.
 """
 from __future__ import annotations
 
@@ -24,7 +19,7 @@ import platform
 import stat as stat_mod
 import struct
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from disk_os.sight import (
     _FILE as _SIGHT_FILE,
@@ -47,6 +42,9 @@ _L2P = struct.Struct("=Iqq")
 FS_IOC_FIEMAP = 0xC020660B
 _FIEMAP_HDR = struct.Struct("=QQIIII")  # fm_start, fm_length, fm_flags, fm_mapped_extents, fm_extent_count, fm_reserved
 _FIEMAP_EXT = struct.Struct("=QQQQQIIII")  # logical, physical, length, reserved64[2], flags, reserved[3]
+FIEMAP_EXTENT_LAST = 0x1
+_FIEMAP_PAGE_SIZE = 64
+_FIEMAP_MAX_PAGES = 256
 FIEMAP_EXTENT_UNKNOWN = 0x2
 FIEMAP_EXTENT_DELALLOC = 0x4
 FIEMAP_EXTENT_DATA_INLINE = 0x200
@@ -54,8 +52,49 @@ FIEMAP_EXTENT_SHARED = 0x2000
 _UNMAPPABLE = FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_DATA_INLINE
 
 
-def physical_key_fd(fd: int) -> int | None:
-    """Device byte offset of the file's first data extent, or None when the kernel cannot say."""
+class _LinuxLayout(NamedTuple):
+    size: int
+    extents: tuple[tuple[int, int, int, bool], ...]  # logical, physical, length, shared
+
+    @property
+    def shared_bytes(self) -> int:
+        return sum(min(length, self.size - start) for start, _, length, shared in self.extents if shared)
+
+    @property
+    def is_fully_cloned(self) -> bool:
+        return self.size > 0 and self.shared_bytes == self.size
+
+
+def _linux_layout(fd: int) -> _LinuxLayout | None:
+    """A partial or stalled FIEMAP reply never establishes whole-file identity."""
+    buf = bytearray(_FIEMAP_HDR.size + _FIEMAP_PAGE_SIZE * _FIEMAP_EXT.size)
+    extents = []
+    start = 0
+    try:
+        size = os.fstat(fd).st_size
+        for _ in range(_FIEMAP_MAX_PAGES):
+            _FIEMAP_HDR.pack_into(buf, 0, start, (1 << 64) - 1 - start, 0, 0, _FIEMAP_PAGE_SIZE, 0)
+            fcntl.ioctl(fd, FS_IOC_FIEMAP, buf, True)
+            mapped = _FIEMAP_HDR.unpack_from(buf)[3]
+            if not 0 < mapped <= _FIEMAP_PAGE_SIZE:
+                return None
+            for i in range(mapped):
+                offset = _FIEMAP_HDR.size + i * _FIEMAP_EXT.size
+                logical, physical, length, _, _, flags, *_ = _FIEMAP_EXT.unpack_from(buf, offset)
+                if (flags & _UNMAPPABLE or not physical or not length or logical < start
+                        or logical >= size or logical + length >= 1 << 64):
+                    return None
+                extents.append((logical, physical, length, bool(flags & FIEMAP_EXTENT_SHARED)))
+                start = logical + length
+                if flags & FIEMAP_EXTENT_LAST:
+                    return _LinuxLayout(size, tuple(extents)) if i == mapped - 1 else None
+    except OSError:
+        return None
+    return None
+
+
+def physical_key_fd(fd: int) -> int | _LinuxLayout | None:
+    """Hashable physical identity, or None when the kernel cannot establish it."""
     if _SYSTEM == "Darwin":
         try:
             out = fcntl.fcntl(fd, F_LOG2PHYS_EXT, _L2P.pack(0, 4096, 0))
@@ -64,24 +103,11 @@ def physical_key_fd(fd: int) -> int | None:
         _flags, _contig, devoffset = _L2P.unpack(out)
         return int(devoffset) if devoffset > 0 else None
     if _SYSTEM == "Linux":
-        buf = bytearray(_FIEMAP_HDR.size + _FIEMAP_EXT.size)
-        _FIEMAP_HDR.pack_into(buf, 0, 0, 0xFFFFFFFFFFFFFFFF, 0, 0, 1, 0)
-        try:
-            fcntl.ioctl(fd, FS_IOC_FIEMAP, buf, True)
-        except OSError:
-            return None
-        mapped = _FIEMAP_HDR.unpack_from(buf, 0)[3]
-        if mapped < 1:
-            return None
-        ext = _FIEMAP_EXT.unpack_from(buf, _FIEMAP_HDR.size)
-        physical, flags = ext[1], ext[5]
-        if flags & _UNMAPPABLE or physical <= 0:
-            return None
-        return int(physical)
+        return _linux_layout(fd)
     return None
 
 
-def physical_key(path: str) -> int | None:
+def physical_key(path: str) -> int | _LinuxLayout | None:
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError:
@@ -119,9 +145,9 @@ def unique_usage(
     unmapped: list[int] = []
     files: list[int] = []
     # key -> [bytes, region_idx]; region_idx -1 once a second region references it.
-    # Key shape: (st_dev, kind, id) where kind=1 is Darwin ATTR_CMNEXT_CLONEID and kind=0 is physical_key offset.
-    keys: dict[tuple[int, int, int], list[int]] = {}
-    multi: dict[tuple[int, int, int], set[int]] = {}
+    # (device, kind, identity): 0 offset, 1 APFS clone ID, 2 Linux physical range.
+    keys: dict[tuple[int, int, int | tuple[int, int]], list[int]] = {}
+    multi: dict[tuple[int, int, int | tuple[int, int]], set[int]] = {}
     hardlinks: set[tuple[int, int]] = set()
     # Non-bulk path skips physical_key() (open/ioctl/close) for unique (st_dev, st_size) single-link files.
     pending_unique: dict[tuple[int, int], tuple[int, int, str, int]] = {}
@@ -131,7 +157,7 @@ def unique_usage(
     unmappable_files = 0
     used_bulk = False
 
-    def _record_key(key: tuple[int, int, int], size: int, ridx: int) -> None:
+    def _record_key(key: tuple[int, int, int | tuple[int, int]], size: int, ridx: int) -> None:
         slot = keys.get(key)
         if slot is None:
             keys[key] = [size, ridx]
@@ -150,7 +176,17 @@ def unique_usage(
             unmapped[ridx] += size
             return
         mapped_files += 1
-        _record_key((st_dev, 0, pk), size, ridx)
+        if isinstance(pk, _LinuxLayout):
+            # Allocation can differ from logical length (sparse or compressed files).
+            # Never attribute more shared space than the file actually occupies.
+            remaining = size
+            for _, physical, length, shared in pk.extents:
+                if shared and length <= remaining:
+                    _record_key((st_dev, 2, (physical, length)), length, ridx)
+                    remaining -= length
+            unmapped[ridx] += remaining
+        else:
+            _record_key((st_dev, 0, pk), size, ridx)
 
     def _region_for(root: str, path: str) -> int:
         if depth <= 0:

@@ -2187,11 +2187,24 @@ def main(argv: list[str] | None = None) -> int:
             if data["decision"] == "wait":
                 code = 3
         elif args.command == "propose-policy":
-            usage_folder = os.path.dirname(_lazy("LeaseStore")(state_db).db_path)
+            usage_folder = os.path.dirname(state_db)
             idle_ram = _lazy("usage").idle_ram_hogs(usage_folder)
+            tmp_report = None
+            if policy.tmp_roots:
+                # The native tmp probe builds a binary on cache miss. Keep previews read-only.
+                previous = os.environ.get("SISO_DISK_NATIVE_DISABLE")
+                os.environ["SISO_DISK_NATIVE_DISABLE"] = "1"
+                try:
+                    tmp_report = _lazy("sweep_tmp")(policy, None, apply=False, preview=True)
+                finally:
+                    if previous is None:
+                        os.environ.pop("SISO_DISK_NATIVE_DISABLE", None)
+                    else:
+                        os.environ["SISO_DISK_NATIVE_DISABLE"] = previous
             data = _lazy("propose").propose_policy(
                 policy,
                 issues=_lazy("list_issues")(status="all", scope="local"),
+                tmp_report=tmp_report,
                 idle_ram_findings=idle_ram,
             )
         elif args.command == "pressure":
