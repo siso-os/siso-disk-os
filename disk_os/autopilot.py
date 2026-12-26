@@ -1551,6 +1551,13 @@ def run_autopilot(
             except (OSError, FsOpError) as exc:
                 step_errors.append(f"tmp:{exc}")
         finish("tmp")
+    zone_res: dict[str, Any] = {"reaped_count": 0, "reaped_bytes": 0}
+    with _phase_lock(lock_file, apply):
+        try:
+            from disk_os.zones import reap_zones
+            zone_res = reap_zones(apply=apply)
+        except OSError as exc:
+            step_errors.append(f"zones:{exc}")
     tmp_after = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
     git_res: dict[str, Any] = {"removed_count": 0, "reclaimed_bytes": 0, "removed": [], "held": []}
     merged: dict[str, Any] = {"repos": [], "freed_bytes": 0}
@@ -1757,6 +1764,7 @@ def run_autopilot(
         + eph_res["reclaimed_bytes"] + hib_bytes_total + git_res["reclaimed_bytes"]
         + merged["freed_bytes"] + thinned["freed_bytes"] + squeezed["freed_bytes"]
         + int(scr_res.get("reclaimed_bytes", 0)) + int(tmp_res.get("reaped_bytes", 0))
+        + int(zone_res.get("reaped_bytes", 0))
     )
     summary = {
         "ts": int(time.time()),

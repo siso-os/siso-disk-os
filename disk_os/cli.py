@@ -66,6 +66,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
     "preserve": ("disk_os.archive", "preserve"),
     "atlas_mod": ("disk_os.atlas", None),
     "inject": ("disk_os.inject", "inject"),
+    "reap_zones": ("disk_os.zones", "reap_zones"),
     "core_reset": ("disk_os.core_reset", None),
     "fingerprint": ("disk_os.fingerprint", None),
     "native_fast": ("disk_os.native_fast", None),
@@ -1952,6 +1953,10 @@ def main(argv: list[str] | None = None) -> int:
             with (_lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
                 browser_reap = _lazy("reap_orphaned_headless_browsers")(store=store, min_age_s=600, dry_run=not args.apply)
                 data = _lazy("sweep_tmp")(policy, store, apply=args.apply, pressure=args.pressure)
+                zone_reap = _lazy("reap_zones")(apply=args.apply)
+            if zone_reap["reaped_count"] > 0 or zone_reap["held_count"] > 0:
+                data["zone_sessions"] = zone_reap
+                data["reaped_bytes"] = int(data.get("reaped_bytes", 0)) + int(zone_reap["reaped_bytes"])
             if browser_reap["detected_count"] > 0:
                 data["orphaned_browsers"] = browser_reap
             data["health"] = []
