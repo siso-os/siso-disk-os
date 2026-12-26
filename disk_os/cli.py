@@ -367,7 +367,13 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
         score -= 5
         findings.append({"severity": "WARN", "code": "scratch-unbacked", "penalty": -5,
                          "detail": ", ".join(f"{i['fingerprint'].split(':', 2)[2]}: {i.get('title', '')}" for i in unbacked[:3])})
-    units = _lazy("units_stale")()
+    try:
+        units = _lazy("units_stale")()
+    except UnicodeDecodeError:
+        # A corrupt unit must not prevent diagnosis or the bounded repair.
+        units = None
+        findings.append({"severity": "WARN", "code": "units-corrupt", "penalty": 0,
+                         "detail": "Invalid scheduler unit encoding. Preview with siso-disk doctor --fix."})
     if units and units["stale"]:
         score -= 5
         findings.append({"severity": "WARN", "code": "units-stale", "penalty": -5,
@@ -403,7 +409,8 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
         )
 
     score = max(0, min(100, score))
-    status = "HEALTHY" if score >= 85 else ("DEGRADED" if score >= 60 else "CRITICAL")
+    severities = {f["severity"] for f in findings}
+    status = "CRITICAL" if "CRIT" in severities else "DEGRADED" if "WARN" in severities else "HEALTHY"
     hints: list[str] = []
     if index_age_s is None:
         hints.append("Run `siso-disk scan` to populate the local read-only index.")
@@ -821,6 +828,11 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             print(f"  [{f['severity']:4s} {f['penalty']:3d}] {f['code']:26s} {f['detail']}")
         if not data["findings"]:
             print("  [PASS    ] All kernel and policy checks clear.")
+        if "fix" in data:
+            fix = data["fix"]
+            print("  Repair preview (add --apply to run)" if fix["dry_run"] else "  Repair results")
+            for item in fix["actions"]:
+                print(f"  {item['kind']} [{item['status']}] {item['detail']}")
     elif cmd == "scan":
         cache_note = (
             f" (cache hits={data.get('worktree_cache_hits', 0)}, misses={data.get('worktree_cache_misses', 0)})"
@@ -1339,7 +1351,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"siso-disk {_lazy('VERSION')}")
 
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor", parents=[common], help="Storage and metadata health audit, with a one-second processor reading")
+    doctor = sub.add_parser("doctor", parents=[common], help="Storage and metadata health audit, with a one-second processor reading")
+    doctor.add_argument("--fix", action="store_true", help="Preview bounded repairs and storage layout advice")
+    doctor.add_argument("--apply", action="store_true", help="Perform the repairs selected by --fix")
+    sub.add_parser("hud", help="Show the last local heartbeat without probing the host")
 
     spaces = sub.add_parser("space", parents=[common], help="Run a command in a disposable workspace")
     actions = spaces.add_subparsers(dest="space_action", required=True)
@@ -1793,8 +1808,17 @@ def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db:
 
 def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
+    if (sys.argv[1:] if argv is None else argv) == ["hud"]:
+        from disk_os.hud import render
+        print(render())
+        return 0
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "hud":
+        from disk_os.hud import render
+        line = render()
+        print(dump_json_envelope(True, int((time.monotonic() - t0) * 1000), {"line": line}) if args.json else line)
+        return 0
     try:
         policy = _lazy("Policy").load(args.policy)
     except (ValueError, OSError):
@@ -1819,7 +1843,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.path if args.command in ("hibernate", "compact-sqlite") else "/")
             before = os.statvfs(target)
         if args.command == "doctor":
+            if args.apply and not args.fix:
+                raise ValueError("doctor --apply requires --fix")
             data, hints = _cmd_doctor(policy, db_path)
+            code = int(data["status"] == "CRITICAL")
+            if args.fix:
+                from disk_os.doctor_fix import repair
+                data["fix"] = repair(policy, apply=args.apply)
         elif args.command == "space":
             spaces = _lazy("spaces")
             opts = dict(spaces_root=args.spaces_root, state_db=state_db)

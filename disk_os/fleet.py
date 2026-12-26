@@ -807,7 +807,28 @@ def _write_units(units: dict[str, str], sched_dir: str) -> tuple[list[str], list
     return written, changed
 
 
-def _activate(units: list[str], sched_dir: str, os_name: str, restart: frozenset[str] | set[str] = frozenset()) -> list[str]:
+def _scheduler_enabled(name: str, os_name: str) -> bool:
+    """Only positive evidence authorizes a refresh. Services follow their timer."""
+    def probe(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(args, capture_output=True, text=True, timeout=3)
+
+    try:
+        if os_name == "Darwin":
+            label = name.removesuffix(".plist")
+            states = probe("launchctl", "print-disabled", f"gui/{os.getuid()}")
+            if states.returncode or any(f'"{label}"' in line and ("disabled" in line or "=> true" in line)
+                                        for line in states.stdout.splitlines()):
+                return False
+            return probe("launchctl", "list", label).returncode == 0
+        timer = name.removesuffix(".service") + ".timer" if name.endswith(".service") else name
+        result = probe("systemctl", "--user", "is-enabled", timer)
+        return result.returncode == 0 and result.stdout.strip() in ("enabled", "enabled-runtime")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _activate(units: list[str], sched_dir: str, os_name: str, restart: frozenset[str] | set[str] = frozenset(),
+              *, refresh_only: bool = False) -> list[str]:
     """Load the units; timers in `restart` restart so a changed cadence (e.g. the 15-minute guard) applies now. The others keep
     their time: a Mac starts counting again when a job is loaded, so on a day with an update every hour the hourly one never ran."""
     activated: list[str] = []
@@ -816,6 +837,8 @@ def _activate(units: list[str], sched_dir: str, os_name: str, restart: frozenset
         for name in units:
             up = os.path.join(sched_dir, name)
             try:
+                if refresh_only and not _scheduler_enabled(name, os_name):
+                    continue
                 if name not in restart and subprocess.run(
                     ["launchctl", "print", f"gui/{uid}/{name.removesuffix('.plist')}"],
                     capture_output=True,
@@ -823,27 +846,37 @@ def _activate(units: list[str], sched_dir: str, os_name: str, restart: frozenset
                 ).returncode == 0:
                     activated.append(name)
                     continue
-                subprocess.run(["launchctl", "bootout", f"gui/{uid}", up], capture_output=True, timeout=30)
+                stopped = subprocess.run(["launchctl", "bootout", f"gui/{uid}", up], capture_output=True, timeout=30)
+                if refresh_only and stopped.returncode:
+                    continue
                 proc = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", up], capture_output=True, text=True, timeout=30)
                 if proc.returncode == 0:
                     activated.append(name)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 continue
     elif shutil.which("systemctl"):
+        if refresh_only:
+            units = [name for name in units if _scheduler_enabled(name, os_name)]
+            if not units:
+                return activated
         try:
-            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30)
-        except subprocess.TimeoutExpired:
+            if subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30).returncode:
+                return activated
+        except (OSError, subprocess.TimeoutExpired):
             return activated
         for name in units:
             if not name.endswith(".timer"):
                 continue
             try:
-                proc = subprocess.run(["systemctl", "--user", "enable", "--now", name], capture_output=True, text=True, timeout=30)
-                if name in restart:
+                if refresh_only:
+                    proc = subprocess.run(["systemctl", "--user", "try-restart", name], capture_output=True, timeout=30)
+                else:
+                    proc = subprocess.run(["systemctl", "--user", "enable", "--now", name], capture_output=True, text=True, timeout=30)
+                if not refresh_only and name in restart:
                     proc = subprocess.run(["systemctl", "--user", "restart", name], capture_output=True, text=True, timeout=30)
                 if proc.returncode == 0:
                     activated.append(name)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 continue
     return activated
 
@@ -851,11 +884,13 @@ def _activate(units: list[str], sched_dir: str, os_name: str, restart: frozenset
 def _refresh_units(
     units: dict[str, str], sched_dir: str, os_name: str, prof: str, state_dir: str, enable: bool, dry_run: bool
 ) -> dict[str, Any]:
+    # In particular, never replace a systemd mask (a link to /dev/null).
+    units = {n: text for n, text in units.items() if not os.path.islink(os.path.join(sched_dir, n))}
     stale = sorted(n for n in units if _unit_differs(os.path.join(sched_dir, n), units[n]))
     if dry_run:
         return {"dry_run": True, "refresh_units": True, "profile": prof, "units_stale": stale}
     written, changed = _write_units(units, sched_dir)
-    activated = _activate(changed, sched_dir, os_name, restart=set(changed)) if enable and changed else []
+    activated = _activate(changed, sched_dir, os_name, restart=set(changed), refresh_only=True) if enable and changed else []
     meta_path = os.path.join(state_dir, "machine.json")
     try:
         with open(meta_path, "r", encoding="utf-8") as fh:
