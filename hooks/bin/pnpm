@@ -1,0 +1,37 @@
+#!/bin/bash -p
+# Skip BASH_ENV in the wrapper itself. Strip every alias of this directory, including symlinks.
+rest=$PATH:
+clean=
+real=
+while [[ -n $rest ]]; do
+  dir=${rest%%:*}
+  rest=${rest#*:}
+  [[ -n $dir && ! $dir/pnpm -ef $0 ]] || continue
+  clean=$clean$dir:
+  if [[ -z $real && -f $dir/pnpm && -x $dir/pnpm ]]; then real=$dir/pnpm; fi
+done
+if [[ -z $real ]]; then echo "siso-disk: pnpm not found on PATH" >&2; exit 127; fi
+export PATH=${clean%:}
+
+store=${PNPM_STORE_DIR:-}
+method=${npm_config_package_import_method:-${NPM_CONFIG_PACKAGE_IMPORT_METHOD:-}}
+action=
+skip=
+for arg in "$@"; do
+  if [[ -n $skip ]]; then skip=; continue; fi
+  case $arg in
+    --) break ;;
+    --store-dir|--store-dir=*|--config.store-dir=*) store= ;;
+    --package-import-method|--package-import-method=*|--config.package-import-method=*) method=explicit ;;
+    -C|--dir|--filter|-F|--config-dir) skip=1 ;;
+    -*) ;;
+    *) action=${action:-$arg} ;;
+  esac
+done
+if [[ -n $store ]]; then
+  case $action in
+    install|add|i) [[ -n $method ]] || set -- --package-import-method=clone-or-copy "$@" ;;
+  esac
+  set -- --store-dir "$store" "$@"
+fi
+exec "$real" "$@"
