@@ -35,7 +35,7 @@ _siso_agent_env() {
       # Without a harness-specific setting, prefer the newly arrived ID.
       if [[ -n $codex && -n $claude && $claude == "${SISO_DISK_OWNER:-}" ]]; then session=$codex; fi ;;
   esac
-  session=${session:-${SISO_DISK_SESSION_ID:-${T3_THREAD_ID:-shell-$PPID}}}
+  session=${session:-${SISO_DISK_SESSION_ID:-${T3_THREAD_ID:-shared}}}
   for key in "$session" "$tenant" "$tool"; do
     case $key in ''|.|..|*[!A-Za-z0-9._-]*) return 0 ;; esac
   done
@@ -94,11 +94,13 @@ EOF
 }
 if [[ -n ${CLAUDECODE:-}${CLAUDE_CODE_SESSION_ID:-}${CODEX_CI:-}${CODEX_THREAD_ID:-}${T3_THREAD_ID:-}${ANTIGRAVITY_AGENT:-}${GEMINI_CLI:-}${GEMINI_SESSION_ID:-} ||
       ${SISO_DISK_AGENT:-} =~ ^(1|claude|codex|gemini|antigravity)$ ]]; then
-  if [[ -n ${ZSH_VERSION:-} ]]; then
-    # shellcheck disable=SC2296  # zsh source path
-    _siso_agent_env "${(%):-%x}"
-  else
-    _siso_agent_env "${BASH_SOURCE[0]}"
+  if [[ ${SISO_DISK_ZONES:-0} == 1 ]]; then
+    if [[ -n ${ZSH_VERSION:-} ]]; then
+      # shellcheck disable=SC2296  # zsh source path
+      _siso_agent_env "${(%):-%x}"
+    else
+      _siso_agent_env "${BASH_SOURCE[0]}"
+    fi
   fi
   if [[ -n ${CLAUDECODE:-}${CODEX_THREAD_ID:-}${ANTIGRAVITY_AGENT:-} ]]; then _siso_disk_wait; fi
 fi

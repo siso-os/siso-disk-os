@@ -20,7 +20,7 @@ END = "# <<< siso-disk-os <<<"
 
 
 def _settings(old: dict, owner: str, tenant: str) -> dict:
-    env = {"BASH_ENV": HOOK, "SISO_DISK_AGENT": owner, "SISO_DISK_TENANT": tenant}
+    env = {"BASH_ENV": HOOK, "SISO_DISK_AGENT": owner, "SISO_DISK_TENANT": tenant, "SISO_DISK_ZONES": "1"}
     previous = old.get("BASH_ENV")
     if previous and previous != HOOK:
         env["SISO_DISK_CHAIN_BASH_ENV"] = previous
@@ -97,6 +97,7 @@ if [ -r {hook} ]; then
   fi
   export BASH_ENV={hook}
   export SISO_DISK_TENANT={shlex.quote(tenant)}
+  export SISO_DISK_ZONES=1
   . "$BASH_ENV"
 fi
 {END}
