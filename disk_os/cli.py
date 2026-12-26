@@ -125,6 +125,8 @@ _LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
     "render_fleet_html": ("disk_os.fleet_plane", "render_fleet_html"),
     "FsOpError": ("disk_os.fs_ops", "FsOpError"),
     "run_lock": ("disk_os.fs_ops", "run_lock"),
+    "seeds": ("disk_os.seeds", None),
+    "tune": ("disk_os.tune", None),
     "clone_deps": ("disk_os.kernels", "clone_deps"),
     "compact_sqlite": ("disk_os.kernels", "compact_sqlite"),
     "LeaseError": ("disk_os.leases", "LeaseError"),
@@ -1068,6 +1070,23 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             f"bin={data.get('bin_path')} units={len(data.get('units', data.get('planned_files', [])))} "
             f"activated={data.get('activated', [])}"
         )
+    elif cmd == "seed":
+        if "key" in data:
+            print(f"SEED {data['action']} {data['key']} {data.get('method', '')} {data['path']}")
+        else:
+            print(f"SEED {data['action']} {data['count']} in {data['root']}")
+            for seed in data["seeds"]:
+                print(f"  {seed['key']}  {seed['age_days']:.1f} days old")
+    elif cmd == "tune":
+        if "files" in data:
+            print("Staged Linux settings. No host settings changed.")
+            for path in data["files"]:
+                print(f"  {path}")
+        else:
+            for item in data["checks"]:
+                print(f"{item['status']:7} {item['name']}  {item['actual']}  (expected {item['expected']})")
+            for split in data["layout"]["cross_mounts"]:
+                print(f"  EXDEV  {split['root']} and {split['other']}")
     elif cmd == "clone-deps":
         mode = "dry-run" if data.get("dry_run") else "cloned"
         drop = format_bytes(data.get("free_drop_bytes", 0))
@@ -1509,6 +1528,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--merge-policy", action="store_true", help="Add new template entries to existing policy.json (never removes; backs up first)")
     p_inst.add_argument("--refresh-units", action="store_true", help="Only re-render and rewrite scheduler units, then reload changed timers")
     p_inst.add_argument("--dry-run", action="store_true")
+
+    p_seed = sub.add_parser("seed", parents=[common], help="Manage immutable dependency seeds")
+    actions = p_seed.add_subparsers(dest="seed_action", required=True)
+    for action in ("status", "create", "clone", "prune"):
+        seed = actions.add_parser(action, parents=[common])
+        seed.add_argument("--seeds-root", help="Private seed store (default under ~/.local/state/siso-disk)")
+        if action in ("create", "clone"):
+            seed.add_argument("project_dir", nargs="?", default=".", help="Project with the matching lockfile")
+            seed.add_argument("directory", nargs="?", default="node_modules",
+                              help="Installed source for create or absent destination for clone, relative to project")
+            seed.add_argument("--allow-copy", action="store_true", help="Permit full copy when CoW is unavailable")
+        elif action == "prune":
+            seed.add_argument("--max-age-days", type=float, default=30)
+            seed.add_argument("--apply", action="store_true", help="Remove eligible seeds (default lists only)")
+
+    p_tune = sub.add_parser("tune", parents=[common], help="Audit agent limits and filesystem layout")
+    mode = p_tune.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Audit only (default)")
+    mode.add_argument("--emit-dir", help="Stage Linux drop-ins without installing them")
+    p_tune.add_argument("--path", action="append", help="Worktree to audit (repeatable)")
 
     p_clone = sub.add_parser("clone-deps", parents=[common], help="Zero-copy CoW dependency clone (Btrfs --reflink=always / APFS clonefile)")
     p_clone.add_argument("src", help="Source worktree/project root containing installed dependencies")
@@ -1973,6 +2012,18 @@ def main(argv: list[str] | None = None) -> int:
                 merge_existing_policy=args.merge_policy,
                 refresh_units=args.refresh_units,
             )
+        elif args.command == "seed":
+            seeds = _lazy("seeds")
+            if args.seed_action == "status":
+                data = seeds.seed_status(args.seeds_root)
+            elif args.seed_action == "prune":
+                data = seeds.prune_seeds(args.max_age_days, args.apply, seeds_root=args.seeds_root, policy=policy)
+            else:
+                operation = seeds.ensure_seed if args.seed_action == "create" else seeds.clone_from_seed
+                data = operation(args.project_dir, args.directory, args.seeds_root, allow_copy=args.allow_copy)
+        elif args.command == "tune":
+            tune = _lazy("tune")
+            data = tune.emit_dropins(args.emit_dir) if args.emit_dir else tune.audit_tune(args.path)
         elif args.command == "clone-deps":
             data = _lazy("clone_deps")(
                 args.src,

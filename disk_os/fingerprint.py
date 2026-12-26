@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from disk_os.native_fast import resolve_native_fn
 from disk_os.clones import physical_key
 from disk_os.policy import Policy
 from disk_os.reapers import git_temp_name
@@ -35,25 +36,6 @@ def unlinked_sizes(output: str) -> dict[tuple[int, int], int]:
         elif line[:1] in ("D", "i", "s"):
             fields[line[0]] = line[1:]
     return files
-
-
-_REAL_SUBPROCESS_RUN = subprocess.run
-
-
-def _native_fn(name: str):
-    if (
-        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
-        or subprocess.run is not _REAL_SUBPROCESS_RUN
-    ):
-        return None
-    try:
-        from disk_os import native_fast
-    except Exception:
-        return None
-    fn = getattr(native_fast, name, None)
-    return fn if callable(fn) else None
 
 
 def _probe(*argv: str) -> str | None:
@@ -87,7 +69,7 @@ def counters(policy: Policy, path: str, dev: int) -> dict:
     mac = sys.platform == "darwin"
     roots = tuple(dict.fromkeys(policy.git_garbage_roots + policy.worktree_roots + policy.scan_roots))
     if _probe is _REAL_PROBE:
-        native_fp = _native_fn("native_fingerprint")
+        native_fp = resolve_native_fn("native_fingerprint")
         if native_fp is not None:
             try:
                 res = native_fp(

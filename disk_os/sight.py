@@ -28,23 +28,9 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
 
+from disk_os.native_fast import resolve_native_fn
+
 _REAL_SUBPROCESS_RUN = subprocess.run
-
-
-def _native_fn(name: str):
-    if (
-        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
-        or subprocess.run is not _REAL_SUBPROCESS_RUN
-    ):
-        return None
-    try:
-        from disk_os import native_fast
-    except Exception:
-        return None
-    fn = getattr(native_fast, name, None)
-    return fn if callable(fn) else None
 
 DATA = "/System/Volumes/Data"
 DEPTH = 7  # folders this far below the volume's top get their own size
@@ -395,7 +381,7 @@ def walk_fast(
     if sys.platform != "darwin" and walk_plainly is not _REAL_WALK_PLAINLY:
         return walk_plainly(top, named=named_tuple, depth=depth, lines=lines_tuple)
 
-    fn = _native_fn("native_walk")
+    fn = resolve_native_fn("native_walk")
     if fn is not None:
         stop_below_free: int | None = None
         if lines_tuple:
@@ -439,9 +425,6 @@ def walk_fast(
                 kwargs["mem_limit_mib"] = MEMORY >> 20
             if has_var_kw or "timeout_s" in params:
                 kwargs["timeout_s"] = max(10.0, float(budget_s or 300.0) + 15.0)
-            if has_var_kw or "build" in params:
-                # Strictly read-only survey: never compile or create ~/.cache inside the measured HOME.
-                kwargs["build"] = False
             try:
                 res = fn(top, **kwargs)
                 if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], dict) and isinstance(res[1], list):
@@ -518,15 +501,10 @@ def volumes() -> tuple[int, dict[str, int]]:
 def deleted_but_open() -> list[tuple[str, int]]:
     """Deleted files that a program still holds: their space comes back only when it closes them."""
     if subprocess.run is _REAL_SUBPROCESS_RUN:
-        native_live = _native_fn("native_live_procs")
+        native_live = resolve_native_fn("native_live_procs")
         if native_live is not None:
             try:
-                data = native_live(include_fds=False, include_unlinked=True, build=False)
-            except TypeError:
-                try:
-                    data = native_live(include_fds=False, include_unlinked=True)
-                except Exception:
-                    data = None
+                data = native_live(include_fds=False, include_unlinked=True)
             except Exception:
                 data = None
             if isinstance(data, dict) and data.get("ok") and isinstance(data.get("open_unlinked"), list):

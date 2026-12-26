@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from disk_os.native_fast import resolve_native_fn
 from disk_os.archive import ArchiveError
 from disk_os.btrfs import detect_engine
 from disk_os.compress import compress_folders
@@ -85,7 +86,6 @@ from disk_os.tracker import (
 
 _REAL_DISCOVER_LIVE = discover_live_proc_paths
 _REAL_RUNNING_BROWSER_STARTS = _running_browser_starts
-_REAL_SUBPROCESS_RUN = subprocess.run
 
 SKIP_COMPRESS_EXTENSIONS = frozenset({
     ".woff2", ".woff", ".png", ".jpg", ".jpeg", ".webp", ".avif",
@@ -98,22 +98,6 @@ _COMPRESS_FILTER_LOCK = threading.Lock()
 _COMPRESS_FILTER_DEPTH = 0
 _ORIG_COMPRESS_IN_FULL: Any = None
 _ORIG_COMPRESS_LIES_BATCH: Any = None
-
-
-def _native_fn(name: str):
-    if (
-        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
-        or subprocess.run is not _REAL_SUBPROCESS_RUN
-    ):
-        return None
-    try:
-        from disk_os import native_fast
-    except Exception:
-        return None
-    fn = getattr(native_fast, name, None)
-    return fn if callable(fn) else None
 
 
 def _ancestor_set(paths: Iterable[str]) -> set[str]:
@@ -559,7 +543,7 @@ def _fetch_live_proc_paths(include_browsers: bool = False) -> tuple[set[str], li
     if _scanner_mod.discover_live_proc_paths is not _REAL_DISCOVER_LIVE:
         return _scanner_mod.discover_live_proc_paths(), None, False
 
-    native_live = _native_fn("native_live_procs")
+    native_live = resolve_native_fn("native_live_procs")
     if native_live is not None:
         try:
             data = native_live(
