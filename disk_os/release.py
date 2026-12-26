@@ -22,9 +22,12 @@ house hud inject intercept kernels leases mcp_server move_guard mutator native_f
 pressure probe propose reapers redact release router saves scanner scratch seeds share sight spaces telemetry
 thin tiering tmpwatch topology tracker traits tune update usage zones
 """.split()
+_RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
 PUBLIC_FILES = (
-    "bin/born", "bin/check-all", "bin/publish", "bin/push-release", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-vault-serve",
+    "bin/born", "bin/check-all", "bin/publish", "bin/push-release", "bin/siso-disk", "bin/siso-disk-mcp",
+    "bin/siso-release-receive", "bin/siso-vault-serve",
     *(f"disk_os/{name}.py" for name in _MODULES),
+    *(f"disk_os/release_receiver/{name}.py" for name in _RECEIVER),
     "native/siso_disk_native.c", "native/siso_fs_helper.c",
     "hooks/01-siso-disk", "hooks/agent-shell.sh", "hooks/claude-session-hooks.example.json",
     "hooks/siso-disk-lease-hook", "hooks/bin/docker", "hooks/bin/git", "hooks/bin/pnpm",
