@@ -105,7 +105,11 @@ class GateTests(Local):
         self.assertIn("starting when there is room", second.communicate(timeout=10)[1])
 
     def test_as_many_as_fit_run_at_once(self):
-        jobs = [self.shell("read line", "--task-class", f"job{i}", "--ram-gib", "10", avail=40) for i in range(4)]
+        # Give the simulated 64 GiB machine four CPUs so memory is the limiting resource.
+        policy = self.home / "machine.json"
+        policy.write_text('{"job_cores": 4}')
+        jobs = [self.shell("read line", "--task-class", f"job{i}", "--policy", str(policy),
+                           "--ram-gib", "10", avail=40) for i in range(4)]
         self.assertTrue(until(lambda: claimed().jobs == 3))  # 40 less a reserve of 6.4 holds three
         time.sleep(1.2)
         self.assertEqual(claimed().jobs, 3)

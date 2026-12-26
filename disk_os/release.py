@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tarfile
 
-VERSION = "3.0.0"
+# The standalone probe and minimal packs can run without the top-level VERSION file.
+VERSION = "5.1.0"
 ROOT = Path(__file__).resolve().parents[1]
 
 

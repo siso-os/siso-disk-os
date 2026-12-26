@@ -362,6 +362,12 @@ def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float,
     ordered = list(dict.fromkeys((TEMPORARY, *_ordered_folders(policy.compress_folders, book, order))))
     rows: dict[str, dict[str, Any]] = {}
     found: list[tuple[int, str, str]] = []
+    walk_failed = False
+
+    def on_error(_error: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
     for idx, folder in enumerate(ordered):
         folder_scan_end = _folder_deadline(scan_end, idx, len(ordered))
         if folder_scan_end is None:
@@ -374,7 +380,7 @@ def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float,
         last = book.get(folder, 0.0)
         checked = 0
         stopped = False
-        for top, folders, files in os.walk(folder):
+        for top, folders, files in os.walk(folder, onerror=on_error):
             folders[:] = [d for d in folders if d != ".git" and not d.endswith(".app") and not is_l0_dir(top, d)]
             for path in (os.path.join(top, name) for name in files):
                 if checked and (checked & 255) == 0 and time.monotonic() > folder_scan_end:
@@ -419,6 +425,9 @@ def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float,
             store.record_receipt(tenant="local", action="COMPRESS_FOLDER", level="L1", path=folder, dest_kind="same-place",
                                  dest_ref=folder, proofs=[{"check": "same-bytes-mode-times", **row}])
     out["freed_bytes"] = sum(r["freed_bytes"] for r in out["folders"])
+    # The scan may run out of time before even starting the next folder.
+    out["complete"] = (not walk_failed and len(rows) == len(ordered)
+                       and not any("stopped" in row for row in rows.values()))
     return out
 
 
