@@ -70,6 +70,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
     "fingerprint": ("disk_os.fingerprint", None),
     "native_fast": ("disk_os.native_fast", None),
     "release": ("disk_os.release", None),
+    "update": ("disk_os.update", None),
     "telemetry": ("disk_os.telemetry", None),
     "tiering": ("disk_os.tiering", None),
     "finished": ("disk_os.finished", None),
@@ -1065,6 +1066,17 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
                 print(f"  [{t.get('status','?'):4s}] [{t.get('priority','P1')}] {t.get('id','?'):13s}  {t.get('title','')}")
         else:
             print(f"TASK [{elapsed_ms}ms]: {data}")
+    elif cmd == "update":
+        print(f"Disk OS {data['old_version'] or 'unknown'} -> {data['new_version'] or 'unknown'}"
+              f"  {data['commit'] or 'unknown revision'} {data['tag'] or ''}")
+        if data.get("recorded"):
+            print(f"Recorded {data['recorded']['kind']} in {data['history']}")
+        if data["interrupted"]:
+            print(f"Unfinished update to {data['interrupted']['new_version']}. Review history before proceeding.")
+        for entry in data["changes"]:
+            print(entry)
+        for path, state in data.get("files", {}).items():
+            print(f"  {state:20s} {path}")
     elif cmd == "install-agent":
         print(
             f"INSTALL-AGENT ({data.get('profile')}, {data.get('os')}/{data.get('engine')}) [{elapsed_ms}ms]: "
@@ -1430,6 +1442,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec = sub.add_parser("reconcile", parents=[common], help="Reconcile any crashed PENDING/MOVED intents")
     p_rec.add_argument("--min-age", type=int, default=900, help="Minimum intent age in seconds before reconciling (default 900s)")
 
+    p_update = sub.add_parser("update", parents=[common], help="Inspect releases, plan changes or record an update")
+    modes = p_update.add_mutually_exclusive_group()
+    modes.add_argument("--status", action="store_true", help="Show local release and unfinished updates (default)")
+    modes.add_argument("--plan", action="store_true", help="Compare release trees without changing files")
+    modes.add_argument("--record-event", choices=("started", "completed", "stopped", "declined"))
+    for option in ("old-dir", "new-dir", "installed-dir", "history", "from-version", "to-version"):
+        p_update.add_argument("--" + option)
+    p_update.add_argument("--receipt", help="JSON details for --record-event (file path or - for stdin)")
     sub.add_parser("release-manifest", parents=[common], help="Show the source revision and immutable payload digest")
     fp = sub.add_parser("fingerprint", parents=[common], help="Attribute unexplained growth since the last five-minute reading")
     fp.add_argument("--path", default="/")
@@ -1902,6 +1922,8 @@ def main(argv: list[str] | None = None) -> int:
             store = _lazy("LeaseStore")(state_db)
             with _lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")):
                 data = {"reconciled": store.reconcile_crashed_intents(min_age_s=args.min_age)}
+        elif args.command == "update":
+            data = _lazy("update").run(args)
         elif args.command == "release-manifest":
             data = _lazy("release").manifest()
             if args.json:

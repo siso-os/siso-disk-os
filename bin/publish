@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Build and verify a release locally. Only --push publishes a tag and release."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT))
+from disk_os.update import read_version, changes
+
+PRIVATE = re.compile(
+    rb"/(?:Users|home)/(?!(?:example|user|me)(?:[/'\"\s]|$))[A-Za-z0-9_][\w.-]*"
+    rb"|\b(?:10\.\d+|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d+){2}\b"
+)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def verify(archive, work, prefix, version, commit):
+    with tarfile.open(archive) as tar:
+        for member in tar:
+            path = Path(member.name)
+            if (path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir())
+                    or not path.parts or path.parts[0] != prefix):
+                raise SystemExit("unsafe archive member")
+            if member.isdir():
+                continue
+            data = tar.extractfile(member).read()
+            if PRIVATE.search(member.name.encode()) or PRIVATE.search(data):
+                raise SystemExit("private home path or network address in release")
+            dest = work / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+    tree = work / prefix
+    notes = changes(tree, None, None)
+    if read_version(tree) != version or not notes or notes[-1].splitlines()[0] != f"## v{version}":
+        raise SystemExit("VERSION does not match the changelog")
+    if json.loads((tree / "DEPLOYED.json").read_text()) != {"commit": commit}:
+        raise SystemExit("wrong release stamp")
+    subprocess.run(["gitleaks", "dir", str(tree), "--no-banner", "--redact"], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-dir", type=Path, default=ROOT / ".out/releases")
+    parser.add_argument("--dry-run", action="store_true", help="verify a temporary archive only")
+    parser.add_argument("--push", action="store_true", help="publish the verified commit with GitHub CLI")
+    args = parser.parse_args()
+    if git("status", "--porcelain", "--untracked-files=all"):
+        raise SystemExit("commit or move local changes before publishing")
+    version = read_version(ROOT)
+    if not version or git("show", "HEAD:VERSION") != version:
+        raise SystemExit("expected a committed VERSION in major.minor.patch form")
+    commit = git("rev-parse", "--verify", "HEAD")
+    prefix = f"siso-disk-os-{version}-{commit}"
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / f"{prefix}.tar.gz"
+        stamp = json.dumps({"commit": commit})
+        git("archive", "--format=tar.gz", f"--prefix={prefix}/",
+            f"--add-virtual-file={prefix}/DEPLOYED.json:{stamp}", "-o", str(archive), commit)
+        verify(archive, Path(tmp), prefix, version, commit)
+        checksum = f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n"
+        print(checksum, end="")
+        if args.dry_run:
+            return
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        target = args.out_dir / archive.name
+        sums = args.out_dir / "SHA256SUMS"
+        shutil.copyfile(archive, target)
+        sums.write_text(checksum)
+        if args.push:
+            tag = f"v{version}"
+            git("push", "origin", f"{commit}:refs/tags/{tag}")
+            subprocess.run(["gh", "release", "create", tag, "--verify-tag", "--generate-notes",
+                            str(target.resolve()), str(sums.resolve())], cwd=ROOT, check=True)
+
+
+if __name__ == "__main__":
+    main()

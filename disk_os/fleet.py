@@ -233,6 +233,10 @@ def merge_policy(existing: dict[str, Any], template: dict[str, Any]) -> tuple[di
     merged = dict(existing)
     added: list[str] = []
     for key, val in template.items():
+        # A bare workspace discovery adds lanes. A profile merge must honor opt-outs.
+        discovery = key == "worktree_roots" and "rescue_object_stores" in template and "scan_roots" not in template
+        if existing.get(key) == [] and not discovery:
+            continue
         if isinstance(val, list) and key != "dedupe_groups":
             cur = list(merged.get(key, []))
             norm = {os.path.normpath(os.path.expanduser(str(x))) if isinstance(x, str) else repr(x) for x in cur}
@@ -249,6 +253,8 @@ def merge_policy(existing: dict[str, Any], template: dict[str, Any]) -> tuple[di
         elif isinstance(val, dict) and isinstance(merged.get(key), dict):
             sub = dict(merged[key])
             for sk, sv in val.items():
+                if sub.get(sk) == []:
+                    continue
                 if isinstance(sv, list):
                     scur = list(sub.get(sk, [])) if isinstance(sub.get(sk), list) else []
                     seen = set(scur)
@@ -265,6 +271,8 @@ def merge_policy(existing: dict[str, Any], template: dict[str, Any]) -> tuple[di
         elif key not in merged:
             merged[key] = val
             added.append(f"{key}=new")
+    if existing.get("dedupe_groups") == []:
+        return merged, added
     have = {g.get("name") for g in merged.get("dedupe_groups", []) if isinstance(g, dict)}
     groups = list(merged.get("dedupe_groups", []))
     for g in template.get("dedupe_groups", []):
@@ -929,7 +937,11 @@ def install_agent(
     # P1-7: Always copy immutable runtime code into ~/.local/share/siso-disk so timers never run from a mutable worktree!
     stable_root = install_root or os.path.join(home, ".local", "share", "siso-disk")
     bin_path = os.path.join(home, ".local", "bin", "siso-disk")
-    policy_path = os.path.join(home, ".config", "siso-disk", "policy.json")
+    # An explicit install home owns its policy, even when the caller exports XDG settings.
+    config_home = os.path.join(home, ".config")
+    if home_dir is None:
+        config_home = os.environ.get("XDG_CONFIG_HOME") or config_home
+    policy_path = os.path.expanduser(os.path.join(config_home, "siso-disk", "policy.json"))
     state_dir = os.path.join(home, ".local", "state", "siso-disk")
     log_dir = os.path.join(state_dir, "logs")
 
