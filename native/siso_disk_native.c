@@ -129,7 +129,11 @@ _Static_assert(sizeof(struct siso_btrfs_fs_info_args) == 1024,
 #    define TMPFS_MAGIC 0x01021994U
 #  endif
 
-/* Exact kernel ABI for FS_IOC_FIEMAP (1 extent query) without external headers. */
+/* Exact kernel ABI for FS_IOC_FIEMAP without external headers. */
+#  define SISO_FIEMAP_PAGE_SIZE 64U
+#  define SISO_FIEMAP_MAX_PAGES 256U
+#  define SISO_FIEMAP_LAST 0x1U
+#  define SISO_FIEMAP_SHARED 0x2000U
 struct siso_fiemap_extent {
     uint64_t fe_logical;
     uint64_t fe_physical;
@@ -146,13 +150,13 @@ struct siso_fiemap_req {
     uint32_t fm_mapped_extents;
     uint32_t fm_extent_count;
     uint32_t fm_reserved;
-    struct siso_fiemap_extent ext;
+    struct siso_fiemap_extent ext[SISO_FIEMAP_PAGE_SIZE];
 };
 
 _Static_assert(sizeof(struct siso_fiemap_extent) == 56,
                "fiemap_extent ABI struct must be 56 bytes");
-_Static_assert(sizeof(struct siso_fiemap_req) == 88,
-               "fiemap_req ABI struct must be 88 bytes");
+_Static_assert(sizeof(struct siso_fiemap_req) == 32 + 56 * SISO_FIEMAP_PAGE_SIZE,
+               "fiemap_req ABI needs a 32-byte header followed by extents");
 
 #  define SISO_FS_IOC_FIEMAP 0xC020660BUL
 #  define SISO_FIEMAP_UNMAPPABLE (0x2U | 0x4U | 0x200U)
@@ -7016,6 +7020,9 @@ typedef struct {
 #endif
     seen128_t        seen_inodes;
     seen64_t         seen_extents;
+#if defined(__linux__)
+    seen128_t        seen_ranges;
+#endif
     deadline_t       dl;
     _Atomic int      walk_incomplete;
     _Atomic uint64_t files_seen;
@@ -7076,22 +7083,36 @@ static bool fp_is_log_name(const char *name) {
 }
 
 #if defined(__linux__)
-static uint64_t linux_fiemap_phys_offset(int dfd, const char *name) {
+/* Count only repeated shared ranges on the target device. A shared prefix
+ * says nothing about the private tail of a partially rewritten reflink. */
+static uint64_t linux_fiemap_duplicates(fp_ctx_t *ctx, int dfd, const char *name, uint64_t allocated) {
     int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return 0;
-    struct siso_fiemap_req req;
-    memset(&req, 0, sizeof(req));
-    req.fm_start = 0;
-    req.fm_length = ~0ULL;
-    req.fm_extent_count = 1;
-    uint64_t phys = 0;
-    if (ioctl(fd, SISO_FS_IOC_FIEMAP, &req) == 0 && req.fm_mapped_extents >= 1) {
-        if ((req.ext.fe_flags & SISO_FIEMAP_UNMAPPABLE) == 0 && req.ext.fe_physical > 0) {
-            phys = req.ext.fe_physical;
+    uint64_t start = 0, duplicates = 0, remaining = allocated;
+    for (unsigned page = 0; page < SISO_FIEMAP_MAX_PAGES && !deadline_expired(&ctx->dl); page++) {
+        struct siso_fiemap_req req = {0};
+        req.fm_start = start;
+        req.fm_length = UINT64_MAX - start;
+        req.fm_extent_count = SISO_FIEMAP_PAGE_SIZE;
+        if (ioctl(fd, SISO_FS_IOC_FIEMAP, &req) != 0 || !req.fm_mapped_extents ||
+            req.fm_mapped_extents > SISO_FIEMAP_PAGE_SIZE) break;
+        for (uint32_t i = 0; i < req.fm_mapped_extents; i++) {
+            const struct siso_fiemap_extent *e = &req.ext[i];
+            if (!e->fe_length || e->fe_logical < start || e->fe_length > UINT64_MAX - e->fe_logical)
+                goto done;
+            start = e->fe_logical + e->fe_length;
+            if ((e->fe_flags & SISO_FIEMAP_SHARED) && !(e->fe_flags & SISO_FIEMAP_UNMAPPABLE) &&
+                e->fe_physical && e->fe_length <= remaining) {
+                if (!seen128_first(&ctx->seen_ranges, e->fe_physical, e->fe_length))
+                    duplicates += e->fe_length;
+                remaining -= e->fe_length;
+            }
+            if (e->fe_flags & SISO_FIEMAP_LAST) goto done;
         }
     }
+done:
     close(fd);
-    return phys;
+    return duplicates;
 }
 #endif
 
@@ -7130,11 +7151,9 @@ static void fp_account_file(fp_ctx_t *ctx, int dfd, const char *name,
     }
 #if defined(__linux__)
     else if (dfd >= 0 && alloc_bytes >= (1024ULL * 1024ULL)) {
-        uint64_t phys = linux_fiemap_phys_offset(dfd, name);
-        if (phys > 0 && !seen64_first(&ctx->seen_extents, phys)) {
-            atomic_fetch_add_explicit(&ctx->c_clones, alloc_bytes, memory_order_relaxed);
-            return;
-        }
+        uint64_t shared = linux_fiemap_duplicates(ctx, dfd, name, alloc_bytes);
+        atomic_fetch_add_explicit(&ctx->c_clones, shared, memory_order_relaxed);
+        alloc_bytes -= shared;
     }
 #else
     (void)dfd;
@@ -7624,6 +7643,9 @@ static int cmd_fingerprint(int argc, char **argv) {
 #endif
     seen128_init(&ctx.seen_inodes);
     seen64_init(&ctx.seen_extents);
+#if defined(__linux__)
+    seen128_init(&ctx.seen_ranges);
+#endif
     uint64_t spent_ms = elapsed_ms_since(t0);
     uint64_t rem_ms = (budget_ms == 0) ? 0 : ((budget_ms > spent_ms) ? (budget_ms - spent_ms) : 1);
     deadline_init_ms(&ctx.dl, rem_ms);
@@ -7714,6 +7736,9 @@ static int cmd_fingerprint(int argc, char **argv) {
     free(ctx.queue);
     seen128_destroy(&ctx.seen_inodes);
     seen64_destroy(&ctx.seen_extents);
+#if defined(__linux__)
+    seen128_destroy(&ctx.seen_ranges);
+#endif
     pthread_mutex_destroy(&ctx.queue_mu);
     pthread_cond_destroy(&ctx.queue_cv);
     for (size_t i = 0; i < n_watches; i++) free(watches[i]);

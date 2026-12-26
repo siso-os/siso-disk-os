@@ -514,7 +514,7 @@ def detect_orphaned_headless_browsers(
 
     Requires: main browser executable (not `--type=` helper or crashpad), explicit `--headless`, `--user-data-dir=`
     under a disposable temp root (never `.t3/userdata` or user profile), `PPID == 1` (or parent is itself a `PPID == 1`
-    orphaned headless browser), `age_s >= min_age_s`, and `0` established TCP CDP sockets.
+    orphaned headless browser), `age_s >= min_age_s`, no CDP pipe and `0` established TCP CDP sockets.
     """
     rows = _collect_browser_ps_rows() if procs is None else procs
     home_tmp = os.path.expanduser("~/tmp/")
@@ -538,6 +538,17 @@ def detect_orphaned_headless_browsers(
             continue
         candidates.append((p, udir))
 
+    # A pipe client has no TCP connection. Protect its ancestors too, since reaping
+    # a browser also signals every descendant, including nested browsers.
+    parents = {p["pid"]: p["ppid"] for p in rows}
+    pipe_held: set[int] = set()
+    for p in rows:
+        if re.search(r"(?:^|\s)--remote-debugging-pipe(?:=|\s|$)", p["args"]):
+            pid = p["pid"]
+            while pid > 1 and pid in parents and pid not in pipe_held:
+                pipe_held.add(pid)
+                pid = parents[pid]
+    candidates = [(p, udir) for p, udir in candidates if p["pid"] not in pipe_held]
     root_orphan_pids = {p["pid"] for p, _ in candidates if p["ppid"] == 1}
     orphans: list[dict[str, Any]] = []
     for p, udir in candidates:

@@ -588,7 +588,8 @@ def _fetch_remote_heartbeat(entry: dict[str, Any]) -> dict[str, Any]:
         "ConnectTimeout=3",
         "--",
         str(ssh_target),
-        f"~/.local/bin/siso-disk heartbeat --node {node_id}{opts} --json",
+        # Only the timer should refresh the saved sample used to detect a missed run.
+        f"~/.local/bin/siso-disk heartbeat --node {node_id}{opts} --no-record --json",
     ]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=6.5)

@@ -13,12 +13,12 @@ case $host$profile in *[!A-Za-z0-9._@-]*|-*) echo "push-release: a plain ssh hos
 root=$(cd "${SISO_DISK_RELEASE:-$HOME/.local/share/siso-disk}" && pwd -P)
 [ -f "$root/disk_os/cli.py" ] || { echo "push-release: no release in $root" >&2; exit 1; }
 # The code itself is the version: a release number stays the same for weeks.
-id=$(cd "$root" && find bin disk_os hooks native ops -type f ! -name '*.pyc' ! -path '*/__pycache__/*' ! -name siso_fs_helper -print0 |
-  LC_ALL=C sort -z | xargs -0 cat | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16)
+helper=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/disk_os/release.py
+id=$(python3 -I "$helper" "$root")
 remote() { ${SISO_DISK_SSH:-ssh -T -o BatchMode=yes -o ConnectTimeout=20} "$host" "$@"; }
 at=$(remote 'cat ~/.local/share/siso-disk/.pushed 2>/dev/null || :')
 [ "$at" != "$id" ] || { echo "current $id"; exit 0; }
-tar -C "$root" --exclude='__pycache__' --exclude='siso_fs_helper' --exclude='./site' --exclude='./assets' --exclude='./tests' -czf - . |
+python3 -I "$helper" "$root" "$id" |
   remote "set -eu; umask 077; PATH=\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH; export PATH
     share=\$HOME/.local/share; live=\$share/siso-disk; new=\$share/siso-disk.incoming; old=\$share/siso-disk.before
     rm -rf \"\$new\"; mkdir -p \"\$new\"; tar -xzf - -C \"\$new\"
