@@ -146,12 +146,25 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(merged, {**current, "scan_roots": ["project"]})
         self.assertEqual(added, ["scan_roots+=project"])
 
-    def test_installer_uses_config_home(self):
+    def test_sandbox_install_ignores_host_config_home(self):
         profile = "mac-client" if platform.system() == "Darwin" else "linux-workstation"
         config = self.base / "config"
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
-            info = fleet.install_agent(profile, home_dir=str(self.home), dry_run=True)
-        self.assertEqual(Path(info["policy_path"]), config / "siso-disk/policy.json")
+            info = fleet.install_agent(profile, home_dir=str(self.home), enable_schedulers=False)
+        expected = self.home / ".config/siso-disk/policy.json"
+        self.assertEqual(Path(info["policy_path"]), expected)
+        self.assertTrue(expected.is_file())
+        self.assertFalse(config.exists())
+
+    def test_installer_uses_config_home_by_default(self):
+        profile = "mac-client" if platform.system() == "Darwin" else "linux-workstation"
+        config = self.base / "config"
+        with patch.dict(os.environ, {"HOME": str(self.home), "XDG_CONFIG_HOME": str(config)}):
+            info = fleet.install_agent(profile, home_dir=None, enable_schedulers=False)
+        expected = config / "siso-disk/policy.json"
+        self.assertEqual(Path(info["policy_path"]), expected)
+        self.assertTrue(expected.is_file())
+        self.assertFalse((self.home / ".config/siso-disk/policy.json").exists())
 
     @unittest.skipUnless(shutil.which("gitleaks"), "publish requires gitleaks")
     def test_publish_verifies_committed_tree_without_pushing(self):

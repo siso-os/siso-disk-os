@@ -937,7 +937,10 @@ def install_agent(
     # P1-7: Always copy immutable runtime code into ~/.local/share/siso-disk so timers never run from a mutable worktree!
     stable_root = install_root or os.path.join(home, ".local", "share", "siso-disk")
     bin_path = os.path.join(home, ".local", "bin", "siso-disk")
-    config_home = os.environ.get("XDG_CONFIG_HOME", os.path.join(home, ".config"))
+    # An explicit install home owns its policy, even when the caller exports XDG settings.
+    config_home = os.path.join(home, ".config")
+    if home_dir is None:
+        config_home = os.environ.get("XDG_CONFIG_HOME") or config_home
     policy_path = os.path.expanduser(os.path.join(config_home, "siso-disk", "policy.json"))
     state_dir = os.path.join(home, ".local", "state", "siso-disk")
     log_dir = os.path.join(state_dir, "logs")
