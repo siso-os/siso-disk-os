@@ -1,5 +1,5 @@
 # What a pull request adds: secrets, tests nothing runs, unsafe workflow lines, conflict markers, oversized files, and mistakes we have
-# already paid for. The check lives in siso-os/siso-ecosystem (packages/ci/README.md there); nothing is copied here.
+# already paid for. The check lives in siso-os/bedrock (ship/bin/siso-basics.ts); nothing is copied here.
 name: basics
 on:
   pull_request:
@@ -10,4 +10,4 @@ permissions:
   contents: read
 jobs:
   basics:
-    uses: siso-os/siso-ecosystem/.github/workflows/basics.yml@a7bb4dc50f2b1222b6c36f7a89a80f4c0a638c39 # v3.37.0
+    uses: siso-os/bedrock/.github/workflows/basics.yml@bdfe2688e3f80ffe9040f83d29d02a9e5aadb537 # X4 cutover (bedrock)
