@@ -632,10 +632,10 @@ class People(Box):
 
     def test_a_health_check_that_hangs_is_stopped_with_its_children(self) -> None:
         note = self.base / "child"
-        hang = f"import subprocess, time\nopen({str(note)!r}, 'w').write(str(subprocess.Popen(['sleep', '60']).pid))\ntime.sleep(60)"
-        code, _ = self.apply(self.release(2, health=hang, health_check={"command": "bin/health", "timeout_s": 2}))
+        hang = f"#!/bin/sh\nsleep 60 &\necho $! > '{note}'\nwait\n".encode()  # a shell starts at once, also on a busy machine
+        code, _ = self.apply(self.release(2, files={"bin/health": hang}, health_check={"command": "bin/health", "timeout_s": 4}))
         self.assertEqual((code, self.running()), (3, "code 1"))
-        shown = subprocess.run(["ps", "-o", "stat=", "-p", note.read_text()], capture_output=True, text=True).stdout.strip()
+        shown = subprocess.run(["ps", "-o", "stat=", "-p", note.read_text().strip()], capture_output=True, text=True).stdout.strip()
         self.assertIn(shown[:1], ("", "Z"))
 
 
