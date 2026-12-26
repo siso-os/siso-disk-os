@@ -18,12 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 _MODULES = """
 __init__ apfs archive atlas autopilot btrfs capacity catalog claims cli clones compress core_reset
 dedupe doctor_fix dup_repos ephemeral fingerprint finished fleet fleet_plane fs_ops gate holders
-house hud inject intercept kernels leases move_guard mutator native_fast optimize_audit packs policy
-pressure propose reapers release router saves scanner scratch seeds share sight spaces telemetry
+house hud inject intercept kernels leases mcp_server move_guard mutator native_fast optimize_audit packs policy
+pressure probe propose reapers redact release router saves scanner scratch seeds share sight spaces telemetry
 thin tiering tmpwatch topology tracker traits tune update usage zones
 """.split()
 PUBLIC_FILES = (
-    "bin/born", "bin/check-all", "bin/publish", "bin/push-release", "bin/siso-disk", "bin/siso-vault-serve",
+    "bin/born", "bin/check-all", "bin/publish", "bin/push-release", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-vault-serve",
     *(f"disk_os/{name}.py" for name in _MODULES),
     "native/siso_disk_native.c", "native/siso_fs_helper.c",
     "hooks/01-siso-disk", "hooks/agent-shell.sh", "hooks/claude-session-hooks.example.json",
