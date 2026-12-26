@@ -76,6 +76,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
     "propose": ("disk_os.propose", None),
     "router": ("disk_os.router", None),
     "share": ("disk_os.share", None),
+    "spaces": ("disk_os.spaces", None),
     "usage": ("disk_os.usage", None),
     "rollup_fleet_patterns": ("disk_os.fleet", "rollup_fleet_patterns"),
     "GUARD_FLOOR_GIB": ("disk_os.fleet", "GUARD_FLOOR_GIB"),
@@ -1140,6 +1141,14 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             r = data["replay"]
             print(f"  7d host, root disk: {r['samples']} samples, {r['below_floor']} below floor  " +
                   " ".join(f"{k}={v}" for k, v in r["decisions"].items()))
+    elif cmd == "space":
+        for space in data["spaces"]:
+            path = space["quarantine_dir"] if space["state"] == "quarantined" else space["space_dir"]
+            print(space.get("action", ""), space["space_id"], space["state"], space["label"], path)
+            if space["rescue_dir"]:
+                print("  rescue", space["rescue_dir"])
+        if not data["spaces"]:
+            print("No matching spaces.")
     elif cmd == "usage":
         for line in _lazy("usage").lines(data):
             print(line)
@@ -1334,6 +1343,24 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--fix", action="store_true", help="Preview bounded repairs and storage layout advice")
     doctor.add_argument("--apply", action="store_true", help="Perform the repairs selected by --fix")
     sub.add_parser("hud", help="Show the last local heartbeat without probing the host")
+
+    spaces = sub.add_parser("space", parents=[common], help="Run a command in a disposable workspace")
+    actions = spaces.add_subparsers(dest="space_action", required=True)
+    commands = {name: actions.add_parser(name, parents=[common]) for name in ("run", "list", "reconcile", "undo")}
+    for action in commands.values():
+        action.add_argument("--spaces-root", metavar="DIR")
+    run = commands["run"]
+    run.add_argument("--label", default="")
+    run.add_argument("--seed-from", metavar="DIR")
+    run.add_argument("--repo", metavar="DIR", help="Rescue an external checkout without moving it")
+    run.add_argument("--hold-seconds", type=int, default=86400)
+    run.add_argument("--immediate", action="store_true", help="Destroy clean spaces on exit")
+    run.add_argument("--slice", action="store_true", help="Request a systemd user scope")
+    run.add_argument("--mem-max", help="Request a scoped memory limit, e.g. 2G")
+    run.add_argument("argv", nargs=argparse.REMAINDER)
+    commands["list"].add_argument("--all", action="store_true")
+    commands["reconcile"].add_argument("--apply", action="store_true")
+    commands["undo"].add_argument("space_id")
 
     p_inject = sub.add_parser("inject", parents=[common], help="Check, install or restore agent shell hooks")
     modes = p_inject.add_mutually_exclusive_group()
@@ -1803,6 +1830,23 @@ def main(argv: list[str] | None = None) -> int:
             if args.fix:
                 from disk_os.doctor_fix import repair
                 data["fix"] = repair(policy, apply=args.apply)
+        elif args.command == "space":
+            spaces = _lazy("spaces")
+            opts = dict(spaces_root=args.spaces_root, state_db=state_db)
+            if args.space_action == "list":
+                rows = spaces.list_spaces(**opts, all=args.all)
+            elif args.space_action == "reconcile":
+                rows = spaces.reconcile_spaces(**opts, apply=args.apply, policy=policy)
+            elif args.space_action == "undo":
+                rows = [spaces.undo_space(args.space_id, **opts, policy=policy)]
+            else:
+                argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+                row = spaces.run_space(argv, **opts, label=args.label, seed_from=args.seed_from, repo=args.repo,
+                                       hold_seconds=args.hold_seconds, immediate=args.immediate, slice=args.slice,
+                                       mem_max=args.mem_max, policy=policy, json_output=args.json)
+                code = row["exit_code"]
+                rows = [row]
+            data = {"spaces": rows}
         elif args.command == "inject":
             data = _lazy("inject")(args, policy)
         elif args.command == "scan":
