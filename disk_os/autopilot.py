@@ -2213,11 +2213,13 @@ def run_guard(
         out["usage"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
     # On a near-full disk, store the largest quiet files compressed first (under heavy.lock so fast tmp/git-garbage
     # sweeps on run.lock are never blocked during compression).
+    compression_complete = False
     if apply and policy.compress_folders and is_urgent(policy, free, floor_b) and _due(store, FIRST_AID_STAMP, FIRST_AID_S):
         try:
             with run_lock(heavy_lock_path), _skip_already_compressed_files():
                 packed = compress_folders(policy, store, dry_run=False, budget_s=300.0, low=True)
                 out["first_aid"] = {"freed_bytes": packed["freed_bytes"]}
+                compression_complete = packed.get("complete") is True
         except (OSError, subprocess.SubprocessError) as exc:
             out["first_aid"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
         if free_bytes is None:
@@ -2319,9 +2321,9 @@ def run_guard(
         dedupe_budget_s=180.0,
         escalated=True,
         trigger="guard-below-floor",
-        # First aid already ran the same low-space pass, even if it saved zero bytes.
+        # Only skip a complete first pass. A timed-out scan still needs the remaining budget.
         # Its savings precede the autopilot baseline and belong only in first_aid.
-        compress_budget_s=0.0 if "freed_bytes" in out.get("first_aid", {}) else COMPRESS_BUDGET_S,
+        compress_budget_s=0.0 if compression_complete else COMPRESS_BUDGET_S,
         max_l2_quarantine_per_run=25,
         issues_path=issues_path,
         runs_path=runs_path,

@@ -2,10 +2,11 @@
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from disk_os import autopilot, release, update
+from disk_os import autopilot, compress, release, update
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
 
@@ -32,7 +33,7 @@ class GuardCapacityTests(unittest.TestCase):
             return result, compress.call_args_list
 
     def test_urgent_cycle_does_not_scan_for_compression_twice(self):
-        result, calls = self.run_urgent_cycle([{"folders": [], "freed_bytes": 0}] * 2)
+        result, calls = self.run_urgent_cycle([{"folders": [], "freed_bytes": 0, "complete": True}] * 2)
         self.assertEqual(result["first_aid"]["freed_bytes"], 0)
         self.assertEqual(len(calls), 1)
         self.assertTrue(calls[0].kwargs["low"])
@@ -43,3 +44,27 @@ class GuardCapacityTests(unittest.TestCase):
         self.assertIn("error", result["first_aid"])
         self.assertEqual(len(calls), 2)
         self.assertGreater(calls[-1].kwargs["budget_s"], 0)
+
+    def test_incomplete_first_aid_still_gets_the_regular_pass(self):
+        result, calls = self.run_urgent_cycle(
+            [{"folders": [], "freed_bytes": 17, "complete": False},
+             {"folders": [], "freed_bytes": 42}])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["first_aid"]["freed_bytes"], 17)
+        self.assertEqual(result["autopilot"]["compressed_bytes"], 42)
+
+    def test_urgent_scan_reports_coverage_including_unvisited_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "apps"
+            folder.mkdir()
+            store = LeaseStore(str(root / "state.sqlite"))
+            policy = Policy(policy_source="test", compress_folders=(str(folder),))
+            with patch.object(compress, "TEMPORARY", str(root)), patch.object(compress, "in_use", return_value=set()):
+                def scan():
+                    return compress._largest_first(policy, store, True, time.monotonic() + 30, {})
+                self.assertTrue(scan()["complete"])
+                with patch.object(compress, "_folder_deadline", side_effect=[time.monotonic() + 30, None]):
+                    self.assertFalse(scan()["complete"])
+                with patch.object(compress, "_folder_deadline", return_value=0):
+                    self.assertFalse(scan()["complete"])
