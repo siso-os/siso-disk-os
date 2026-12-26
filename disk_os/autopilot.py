@@ -1442,6 +1442,9 @@ def _phase_free() -> int | None:
     return fs.f_bavail * fs.f_frsize if fs.f_frsize > 0 and fs.f_bavail >= 0 else None
 
 
+COMPRESS_BUDGET_S = 120.0
+
+
 def run_autopilot(
     policy: Policy,
     store: LeaseStore,
@@ -1462,7 +1465,7 @@ def run_autopilot(
     max_scratch_entries: int = 50,
     floor_bytes: int | None = None,
     free_bytes: int | None = None,
-    compress_budget_s: float = 120.0,
+    compress_budget_s: float = COMPRESS_BUDGET_S,
 ) -> dict[str, Any]:
     """Fail-closed autonomous cleanup cycle with per-phase locking.
 
@@ -1577,7 +1580,7 @@ def run_autopilot(
             step_errors += [f"thin:{r['path']}:{r['error']}" for r in thinned["repos"] if "error" in r]
     finish("git")
     squeezed: dict[str, Any] = {"folders": [], "freed_bytes": 0}
-    if apply and policy.compress_folders:
+    if apply and policy.compress_folders and compress_budget_s > 0:
         with _phase_lock(heavy_lock_file, apply):
             try:
                 with _skip_already_compressed_files():
@@ -2316,6 +2319,9 @@ def run_guard(
         dedupe_budget_s=180.0,
         escalated=True,
         trigger="guard-below-floor",
+        # First aid already ran the same low-space pass, even if it saved zero bytes.
+        # Its savings precede the autopilot baseline and belong only in first_aid.
+        compress_budget_s=0.0 if "freed_bytes" in out.get("first_aid", {}) else COMPRESS_BUDGET_S,
         max_l2_quarantine_per_run=25,
         issues_path=issues_path,
         runs_path=runs_path,
