@@ -65,6 +65,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
     "archive_git_ref": ("disk_os.archive", "archive_git_ref"),
     "preserve": ("disk_os.archive", "preserve"),
     "atlas_mod": ("disk_os.atlas", None),
+    "inject": ("disk_os.inject", "inject"),
     "core_reset": ("disk_os.core_reset", None),
     "fingerprint": ("disk_os.fingerprint", None),
     "native_fast": ("disk_os.native_fast", None),
@@ -793,6 +794,11 @@ def _print_human(cmd: str, data: dict[str, Any], hints: list[str], elapsed_ms: i
             print(f"  refused: {line}")
         print(f"{data['verdict']} {data['path']}  [{elapsed_ms}ms]")
         return
+    if cmd == "inject":
+        print(f"Agent hooks ({data['mode']}), {data['changed']} files changed")
+        for row in data["files"]:
+            print(f"  {data['mode'] if row['changed'] else row['status']}  {row['path']}")
+        return
     if cmd == "doctor":
         h = data["health"]
         print(f"HEALTH SCORE: {data['score']}/100 ({data['status']})  [{elapsed_ms}ms]")
@@ -1295,6 +1301,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", parents=[common], help="Storage and metadata health audit, with a one-second processor reading")
 
+    p_inject = sub.add_parser("inject", parents=[common], help="Check, install or restore agent shell hooks")
+    modes = p_inject.add_mutually_exclusive_group()
+    for action in ("check", "apply", "remove"):
+        modes.add_argument("--" + action, dest="inject_mode", action="store_const", const=action)
+    p_inject.set_defaults(inject_mode="check")
+    p_inject.add_argument("--home", metavar="DIR")
+    p_inject.add_argument("--claude-settings", metavar="PATH")
+    p_inject.add_argument("--codex-config", metavar="PATH")
+    p_inject.add_argument("--shell-rc", action=argparse.BooleanOptionalAction, default=True,
+                          help="Include interactive Bash and zsh profiles (default on)")
+
     p_scan = sub.add_parser("scan", parents=[common], help="Read-only index scan into local SQLite")
     p_scan.add_argument("--budget", type=float, default=2.0, help="Seconds per top-level region")
     p_scan.add_argument("--no-worktrees", action="store_true", help="Skip git worktree proofs")
@@ -1717,6 +1734,8 @@ def main(argv: list[str] | None = None) -> int:
             before = os.statvfs(target)
         if args.command == "doctor":
             data, hints = _cmd_doctor(policy, db_path)
+        elif args.command == "inject":
+            data = _lazy("inject")(args, policy)
         elif args.command == "scan":
             data = _lazy("run_scan")(
                 policy,

@@ -1,0 +1,34 @@
+#!/bin/bash -p
+# Skip BASH_ENV in the wrapper itself. Strip every alias of this directory, including symlinks.
+rest=$PATH:
+clean=
+real=
+while [[ -n $rest ]]; do
+  dir=${rest%%:*}
+  rest=${rest#*:}
+  [[ -n $dir && ! $dir/git -ef $0 ]] || continue
+  clean=$clean$dir:
+  if [[ -z $real && -f $dir/git && -x $dir/git ]]; then real=$dir/git; fi
+done
+if [[ -z $real ]]; then echo "siso-disk: git not found on PATH" >&2; exit 127; fi
+export PATH=${clean%:}
+
+check_git() {
+  local cwd=$PWD
+  while (( $# )); do
+    case $1 in
+      -C) [[ $2 == /* ]] && cwd=$2 || cwd=$cwd/$2; shift ;;
+      -C?*) [[ ${1:2} == /* ]] && cwd=${1:2} || cwd=$cwd/${1:2} ;;
+      -c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env) shift ;;
+      -*) ;;
+      clone|worktree)
+        [[ $1 == clone || $2 == add ]] || return 0
+        python3 -IB "${0%/*}/../../disk_os/intercept.py" "$cwd" "$@"
+        return $? ;;
+      *) return 0 ;;
+    esac
+    shift
+  done
+}
+check_git "$@" || exit $?
+exec "$real" "$@"
