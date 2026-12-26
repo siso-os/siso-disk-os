@@ -13,27 +13,12 @@ import subprocess
 import time
 from typing import Any
 
+from disk_os.native_fast import resolve_native_fn
 from disk_os.btrfs import detect_engine
 
 _REAL_PLATFORM_SYSTEM = platform.system
 _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_TIME_SLEEP = time.sleep
-
-
-def _native_fn(name: str):
-    if (
-        os.environ.get("SISO_DISK_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_NATIVE_DISABLE") == "1"
-        or os.environ.get("SISO_DISK_NO_NATIVE") == "1"
-        or subprocess.run is not _REAL_SUBPROCESS_RUN
-    ):
-        return None
-    try:
-        from disk_os import native_fast
-    except Exception:
-        return None
-    fn = getattr(native_fast, name, None)
-    return fn if callable(fn) else None
 
 
 def _empty_memory() -> dict[str, Any]:
@@ -307,16 +292,11 @@ def collect_memory() -> dict[str, Any]:
         or _probe_linux_memory is not _REAL_PROBE_LINUX_MEMORY
     )
     if not patched:
-        native_cap = _native_fn("native_capacity")
+        native_cap = resolve_native_fn("native_capacity")
         if native_cap is not None:
             try:
                 # Strictly read-only probe: never cold-compile or create ~/.cache during capacity/memory checks.
-                data = native_cap(path="/", cpu_sample_ms=0, build=False)
-            except TypeError:
-                try:
-                    data = native_cap(path="/", cpu_sample_ms=0)
-                except Exception:
-                    data = None
+                data = native_cap(path="/", cpu_sample_ms=0)
             except Exception:
                 data = None
             if isinstance(data, dict):
@@ -447,17 +427,12 @@ def collect_cpu(seconds: float = 1.0) -> dict[str, Any]:
         or time.sleep is not _REAL_TIME_SLEEP
     )
     if not patched and seconds > 0:
-        native_cap = _native_fn("native_capacity")
+        native_cap = resolve_native_fn("native_capacity")
         if native_cap is not None:
             sample_ms = max(1, int(round(seconds * 1000)))
             try:
                 # Skip cold C compilation on the CPU sampling path so 1.8s pressure deadlines are never blown.
-                data = native_cap(path="/", cpu_sample_ms=sample_ms, timeout_s=max(3.0, seconds + 3.0), build=False)
-            except TypeError:
-                try:
-                    data = native_cap(path="/", cpu_sample_ms=sample_ms, timeout_s=max(3.0, seconds + 3.0))
-                except Exception:
-                    data = None
+                data = native_cap(path="/", cpu_sample_ms=sample_ms, timeout_s=max(3.0, seconds + 3.0))
             except Exception:
                 data = None
             if isinstance(data, dict):
@@ -554,15 +529,10 @@ def memory_pressure_reasons(mem: dict[str, Any]) -> list[str]:
 def _probe_tmpfs(paths: tuple[str, ...] = ("/tmp", "/dev/shm")) -> list[dict[str, Any]]:
     """RAM-backed tmpfs mounts only (statvfs + mount type, no walk)."""
     if subprocess.run is _REAL_SUBPROCESS_RUN:
-        native_cap = _native_fn("native_capacity")
+        native_cap = resolve_native_fn("native_capacity")
         if native_cap is not None:
             try:
-                data = native_cap(path="/", cpu_sample_ms=0, tmpfs_paths=list(paths), build=False)
-            except TypeError:
-                try:
-                    data = native_cap(path="/", cpu_sample_ms=0, tmpfs_paths=list(paths))
-                except Exception:
-                    data = None
+                data = native_cap(path="/", cpu_sample_ms=0, tmpfs_paths=list(paths))
             except Exception:
                 data = None
             if isinstance(data, dict) and isinstance(data.get("tmpfs"), list):
@@ -736,7 +706,7 @@ def _top_rss_processes(limit: int = 5) -> list[dict[str, Any]]:
         return []
 
 
-def collect_pressure(deep: bool = False, deadline_s: float = 1.8) -> dict[str, Any]:
+def collect_pressure(deep: bool = False, deadline_s: float = 1.8, path: str = "/") -> dict[str, Any]:
     """Run processor, RAM, swap, PSI, VM sparse disk & Docker probes in parallel under a hard 1.8s deadline."""
     from concurrent.futures import ThreadPoolExecutor, wait  # Slow to load, and nothing else here needs it.
 
@@ -752,7 +722,7 @@ def collect_pressure(deep: bool = False, deadline_s: float = 1.8) -> dict[str, A
         "tmpfs": pool.submit(_probe_tmpfs),
     }
     # After the probes have started. On a busy host this alone can take the second that the processor reading needs.
-    health = detect_engine("/").fs_health("/")
+    health = detect_engine(path).fs_health(path)
     remaining = max(0.2, deadline_s - (time.monotonic() - t0))
     done, pending = wait(futs.values(), timeout=remaining)
     results: dict[str, Any] = {}
@@ -924,6 +894,7 @@ def collect_pressure(deep: bool = False, deadline_s: float = 1.8) -> dict[str, A
         "signals": signals,
         "cpu": cpu,
         "disk": {
+            "path": os.fspath(path),
             "total_bytes": health.df_total_bytes,
             "free_bytes": free_raw,
             "free_structural_bytes": free_structural,

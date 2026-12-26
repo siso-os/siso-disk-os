@@ -6,6 +6,7 @@ import os
 import sys
 from typing import Iterable
 
+from disk_os import topology
 from disk_os.apfs import ApfsEngine
 from disk_os.traits import FsHealth
 
@@ -45,42 +46,21 @@ def _find_btrfs_sysfs_dir(mount: str = "/", sysfs_root: str = "/sys/fs/btrfs") -
     """Locate the Btrfs sysfs UUID directory for the mounted filesystem."""
     if not os.path.isdir(sysfs_root):
         return None
-    candidates: list[str] = []
-    for entry in sorted(os.listdir(sysfs_root)):
-        full = os.path.join(sysfs_root, entry)
-        if os.path.isdir(os.path.join(full, "allocation")) and os.path.isdir(
-            os.path.join(full, "devices")
-        ):
-            candidates.append(full)
-    if not candidates:
+    info = topology.mount_for(mount)
+    if info["fstype"] != "btrfs":
         return None
-    if len(candidates) == 1:
-        return candidates[0]
-    # Prefer the UUID matching mount's source device basename when multiple exist.
-    mount_dev = _mount_source_basename(mount)
-    if mount_dev:
-        for cand in candidates:
-            if os.path.exists(os.path.join(cand, "devices", mount_dev)):
-                return cand
-    return candidates[0]
+    source = info.get("source") or ""
+    device = os.path.basename(os.path.realpath(source)) if source.startswith("/dev/") else None
+    candidates = _sysfs_candidates(sysfs_root)
+    if device:
+        return next((p for p in candidates if os.path.exists(os.path.join(p, "devices", device))), None)
+    return candidates[0] if len(candidates) == 1 else None
 
 
-def _mount_source_basename(mount: str) -> str | None:
-    try:
-        with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
-            for line in handle:
-                parts = line.split(" - ", 1)
-                if len(parts) != 2:
-                    continue
-                left = parts[0].split()
-                right = parts[1].split()
-                if len(left) >= 5 and left[4] == mount and len(right) >= 2:
-                    src = right[1]
-                    if src.startswith("/dev/"):
-                        return os.path.basename(os.path.realpath(src))
-    except OSError:
-        return None
-    return None
+def _sysfs_candidates(sysfs_root: str) -> list[str]:
+    return [entry.path for entry in os.scandir(sysfs_root)
+            if os.path.isdir(os.path.join(entry.path, "allocation"))
+            and os.path.isdir(os.path.join(entry.path, "devices"))]
 
 
 class PosixEngine:
@@ -116,7 +96,12 @@ class BtrfsEngine:
         self._sysfs_root = sysfs_root
 
     def fs_health(self, mount: str = "/") -> FsHealth:
-        fs_dir = _find_btrfs_sysfs_dir(mount, self._sysfs_root)
+        # An explicitly supplied offline sysfs snapshot has no live mount table.
+        if mount == "/" and self._sysfs_root != "/sys/fs/btrfs" and os.path.isdir(self._sysfs_root):
+            candidates = _sysfs_candidates(self._sysfs_root)
+            fs_dir = candidates[0] if len(candidates) == 1 else _find_btrfs_sysfs_dir(mount, self._sysfs_root)
+        else:
+            fs_dir = _find_btrfs_sysfs_dir(mount, self._sysfs_root)
         if not fs_dir:
             return PosixEngine().fs_health(mount)
 
