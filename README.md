@@ -6,6 +6,15 @@
 
 **Stops parallel coding agents from filling and wrecking your disk.** See what is filling it in milliseconds, free space without touching your work, and undo a cleanup for 24 hours.
 
+**[Open in T3 Code](https://app.t3.codes/new?prompt=Set%20up%20Disk%20OS%20from%20the%20latest%20verified%20siso-os%2Fsiso-disk-os%20release.%20Follow%20setup%2FPLAYBOOK.md.%20Audit%20my%20disk%2C%20explain%20what%27s%20consuming%20space%2C%20tailor%20my%20local%20policy%2C%20preview%20cleanup%20and%20verify%20installation.%20Never%20enable%20automatic%20deletion%20without%20my%20consent.)** or copy this prompt into your coding agent.
+
+```text
+Set up Disk OS from the latest verified siso-os/siso-disk-os release. Follow setup/PLAYBOOK.md. Audit my disk, explain what's consuming space, tailor my local policy, preview cleanup and verify installation. Never enable automatic deletion without my consent.
+```
+
+The [setup playbook](setup/PLAYBOOK.md) starts with a disk audit. You choose which changes to allow.
+Already installed? Run `siso-disk update --status` and follow the [upgrade guide](UPDATING.md).
+
 ![SISO Disk OS Live Terminal Demo](./assets/hero.svg)
 
 **Fail-closed, kernel-native storage observability, multi-owner workspace leases, L1.5 build-dir hibernation, and proof-carrying archival for AI coding agent fleets.**

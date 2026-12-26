@@ -29,6 +29,7 @@
     "title": "Cleaning by hand is a gamble",
     "words": "We give each coding agent its own copy of a project. Every copy brings its own packages and builds, so the disk fills fast. The usual cleanup commands also delete ignored files, like `.env`, without a word. So we wrote one tool with a simple rule: if it can't prove something is safe to clear, it leaves it alone."
   },
+  "action": {"label": "Open in T3 Code", "href": "https://app.t3.codes/new?prompt=Set%20up%20Disk%20OS%20from%20the%20latest%20verified%20siso-os%2Fsiso-disk-os%20release.%20Follow%20setup%2FPLAYBOOK.md.%20Audit%20my%20disk%2C%20explain%20what%27s%20consuming%20space%2C%20tailor%20my%20local%20policy%2C%20preview%20cleanup%20and%20verify%20installation.%20Never%20enable%20automatic%20deletion%20without%20my%20consent.", "second": {"label": "Manual install", "href": "#install"}},
   "install": {
     "title": "Look first. Clean later.",
     "needs": "Free and open source under MIT, for macOS and Linux. It needs Python 3.11 and git, and installs no Python packages.",
@@ -38,7 +39,8 @@
       { "say": "preview a cleanup; nothing is deleted without --apply", "run": "./bin/siso-disk autopilot" },
       { "say": "to hold finished copies, name a list of folders it must never move (it can be empty)", "run": "touch ~/never-move.md\nexport SISO_MOVE_GUARD_DECISIONS=~/never-move.md" }
     ],
-    "prompt": "Set up Disk OS for me from https://github.com/siso-os/siso-disk-os. Read its README first. Run doctor, scan --fast and top, and tell me in plain words what is filling my disk. Then preview a cleanup with autopilot and show me the list. Don't use --apply until I say yes."
+    "action": {"label": "Open in T3 Code", "href": "https://app.t3.codes/new?prompt=Set%20up%20Disk%20OS%20from%20the%20latest%20verified%20siso-os%2Fsiso-disk-os%20release.%20Follow%20setup%2FPLAYBOOK.md.%20Audit%20my%20disk%2C%20explain%20what%27s%20consuming%20space%2C%20tailor%20my%20local%20policy%2C%20preview%20cleanup%20and%20verify%20installation.%20Never%20enable%20automatic%20deletion%20without%20my%20consent."},
+    "prompt": "Set up Disk OS from the latest verified siso-os/siso-disk-os release. Follow setup/PLAYBOOK.md. Audit my disk, explain what's consuming space, tailor my local policy, preview cleanup and verify installation. Never enable automatic deletion without my consent."
   },
   "more": [
     { "ask": "What if it meets a folder it doesn't know?", "say": "It leaves it alone. A folder no rule covers is only reported, never cleared." },
